@@ -16,9 +16,17 @@ fn main() {
 }
 
 fn fw_dir() -> Option<PathBuf> {
+    if let Some(env_dir) = env::var_os("H7_FW_DIR").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(env_dir);
+        return p.join("app").join("app_main.c").is_file().then_some(p);
+    }
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let cand = env::var_os("H7_FW_DIR").map(PathBuf::from).unwrap_or_else(|| manifest.join("..").join("H743ZI2"));
-    cand.join("app").join("app_main.c").is_file().then_some(cand)
+    let candidates = [
+        manifest.join("..").join("H743ZI2"),
+        manifest.join("..").join("ProjectSTM32").join("STM32H743"),
+        manifest.join("..").join("ProjectSTM").join("H743ZI2"),
+    ];
+    candidates.into_iter().find(|c| c.join("app").join("app_main.c").is_file())
 }
 
 fn c_files(dir: &Path, out: &mut Vec<PathBuf>) {

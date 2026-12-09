@@ -6,8 +6,12 @@ use super::catalog::Role;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+#[cfg(not(no_vboard))]
+use std::sync::Mutex;
+use std::time::Duration;
+#[cfg(not(no_vboard))]
+use std::time::Instant;
 
 pub const DEFAULT_PORT: u16 = 51051;
 
@@ -120,11 +124,13 @@ pub fn fw_dir() -> Option<&'static str> {
 }
 
 /// Код прошивки один на процесс (глобальные переменные C): всё идёт через этот замок.
+#[cfg(not(no_vboard))]
 struct Core {
     t0: Instant,
     log_tail: Vec<u8>,
 }
 
+#[cfg(not(no_vboard))]
 static CORE: Mutex<Option<Core>> = Mutex::new(None);
 
 #[cfg(not(no_vboard))]
