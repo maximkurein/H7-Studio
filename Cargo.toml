@@ -1,0 +1,31 @@
+[package]
+name = "h7-studio"
+description = "H7 Studio — отладочная студия общей платы контроллера БУ/БЗ (STM32H743ZIT6 / NUCLEO-H743ZI2): роль по PG14, устройства, обмен nanopb-TCP, виртуальная плата на коде прошивки, лог USART3, SWD"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[[bin]]
+name = "h7-studio"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow", "persistence", "wayland", "x11"] }
+serialport = { version = "4.7", default-features = false }
+prost = "0.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "6"
+
+[build-dependencies]
+cc = "1"
+embed-resource = "3.0.12"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+
+[profile.dev.package."*"]
+opt-level = 2

@@ -1,0 +1,85 @@
+//! 1) Виртуальная плата: собрать код прошивки `app/` (кроме порта STM32 HAL) вместе с
+//!    `vboard/hal_mock.c`. Папка прошивки: `H7_FW_DIR`, иначе `../H743ZI2` рядом со студией.
+//!    Нет прошивки — студия собирается без виртуальной платы (cfg `no_vboard`).
+//! 2) Windows: вшить иконку в exe.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn main() {
+    println!("cargo::rustc-check-cfg=cfg(no_vboard)");
+    println!("cargo:rerun-if-env-changed=H7_FW_DIR");
+    println!("cargo:rerun-if-changed=vboard");
+    vboard();
+    icon();
+}
+
+fn fw_dir() -> Option<PathBuf> {
+    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let cand = env::var_os("H7_FW_DIR").map(PathBuf::from).unwrap_or_else(|| manifest.join("..").join("H743ZI2"));
+    cand.join("app").join("app_main.c").is_file().then_some(cand)
+}
+
+fn c_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            c_files(&p, out);
+        } else if p.extension().is_some_and(|x| x == "c") && p.file_name().is_some_and(|n| n != "stm32h7_hal_port.c") {
+            out.push(p);
+        }
+    }
+}
+
+fn vboard() {
+    let Some(fw) = fw_dir() else {
+        println!("cargo:warning=прошивка H743ZI2 не найдена (H7_FW_DIR или ../H743ZI2): студия без виртуальной платы");
+        println!("cargo:rustc-cfg=no_vboard");
+        return;
+    };
+    let app = fw.join("app");
+    println!("cargo:rerun-if-changed={}", app.display());
+    println!("cargo:rustc-env=H7_FW_DIR={}", fw.display());
+    let mut files = vec![];
+    c_files(&app, &mut files);
+    files.sort();
+    let mut b = cc::Build::new();
+    b.files(&files).file("vboard/hal_mock.c").include(&app).include("vboard").warnings(false);
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        b.flag("/D_CRT_SECURE_NO_WARNINGS").flag("/std:c11");
+    } else {
+        b.flag("-std=c11");
+    }
+    b.compile("h7vboard");
+}
+
+fn icon() {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    println!("cargo:rerun-if-changed=assets/icon.png");
+    let png = fs::read("assets/icon.png").expect("assets/icon.png");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    let ico = out_dir.join("icon.ico");
+    fs::write(&ico, png_ico(&png)).expect("write icon.ico");
+    let rc = out_dir.join("app.rc");
+    let ico_rc = ico.display().to_string().replace('\\', "/");
+    fs::write(&rc, format!("1 ICON \"{ico_rc}\"\r\n")).expect("write app.rc");
+    embed_resource::compile(&rc, embed_resource::NONE).manifest_optional().expect("embed Windows icon");
+}
+
+fn png_ico(png: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(22 + png.len());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&(png.len() as u32).to_le_bytes());
+    out.extend_from_slice(&22u32.to_le_bytes());
+    out.extend_from_slice(png);
+    out
+}
