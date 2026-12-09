@@ -4,7 +4,7 @@ use super::frame::{self, HEADER};
 use super::pb;
 use prost::Message;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 pub struct Client {
@@ -34,6 +34,10 @@ impl Client {
         sock.set_write_timeout(Some(timeout)).ok();
         sock.set_nodelay(true).ok();
         Ok(Client { sock, addr: addr.to_string() })
+    }
+
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.sock.local_addr().ok()
     }
 
     /// Сырой обмен кадром; ошибка связи кладётся в `Exchange::err`.

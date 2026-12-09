@@ -4,14 +4,10 @@
 
 use super::catalog::Role;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-#[cfg(not(no_vboard))]
-use std::sync::Mutex;
-use std::time::Duration;
-#[cfg(not(no_vboard))]
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_PORT: u16 = 51051;
 
@@ -218,6 +214,46 @@ fn step() {
     with_core(|_| unsafe { ffi::vb_step_10ms() });
 }
 
+/// События внешних клиентов (ugctl-node / UGCTL), подключённых к виртуальной плате.
+#[derive(Clone, Debug)]
+pub enum VEvent {
+    Connected(String),
+    Disconnected(String),
+    Frame {
+        peer: String,
+        tag: u8,
+        tx: Vec<u8>,
+        rx: Vec<u8>,
+        ms: f64,
+    },
+}
+
+static STUDIO_PEER: Mutex<Option<SocketAddr>> = Mutex::new(None);
+static EVENTS: Mutex<Vec<VEvent>> = Mutex::new(Vec::new());
+
+/// Запомнить локальный адрес клиента самой студии, чтобы не дублировать его обмены как внешние.
+pub fn set_studio_peer(addr: Option<SocketAddr>) {
+    *STUDIO_PEER.lock().unwrap_or_else(|e| e.into_inner()) = addr;
+}
+
+fn is_studio_peer(peer: Option<SocketAddr>) -> bool {
+    let sp = *STUDIO_PEER.lock().unwrap_or_else(|e| e.into_inner());
+    sp.is_some() && sp == peer
+}
+
+fn push_event(ev: VEvent) {
+    let mut g = EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() >= 2000 {
+        let drop_n = g.len() - 1500;
+        g.drain(..drop_n);
+    }
+    g.push(ev);
+}
+
+pub fn take_events() -> Vec<VEvent> {
+    std::mem::take(&mut *EVENTS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// Запущенная виртуальная плата: TCP-сервер и задача 10 мс.
 pub struct VBoard {
     stop: Arc<AtomicBool>,
@@ -252,9 +288,9 @@ impl VBoard {
             .spawn(move || {
                 while !s2.load(Ordering::Relaxed) {
                     match listener.accept() {
-                        Ok((sock, _)) => {
+                        Ok((sock, peer)) => {
                             let s3 = s2.clone();
-                            std::thread::spawn(move || serve(sock, s3));
+                            std::thread::spawn(move || serve(sock, Some(peer), s3));
                         }
                         Err(_) => std::thread::sleep(Duration::from_millis(30)),
                     }
@@ -276,29 +312,55 @@ impl Drop for VBoard {
 }
 
 /// Как `ugctl_tcp_server_task`: кадр за кадром; ошибка разбора — закрыть соединение.
-fn serve(mut sock: TcpStream, stop: Arc<AtomicBool>) {
+fn serve(mut sock: TcpStream, peer: Option<SocketAddr>, stop: Arc<AtomicBool>) {
     sock.set_nonblocking(false).ok();
     sock.set_read_timeout(Some(Duration::from_millis(200))).ok();
     sock.set_nodelay(true).ok();
+    let peer_str = peer.map(|a| a.to_string()).unwrap_or_else(|| "внешн".into());
+    let mut logged_conn = false;
     while !stop.load(Ordering::Relaxed) {
         let mut hdr = [0u8; super::frame::HEADER];
         match sock.read_exact(&mut hdr) {
             Ok(()) => {}
             Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
-            Err(_) => return,
+            Err(_) => break,
         }
-        let Ok((len, _)) = super::frame::parse_header(&hdr) else { return };
+        let external = !is_studio_peer(peer);
+        if external && !logged_conn {
+            push_event(VEvent::Connected(peer_str.clone()));
+            logged_conn = true;
+        }
+        let Ok((len, tag)) = super::frame::parse_header(&hdr) else {
+            if external {
+                push_event(VEvent::Frame {
+                    peer: peer_str.clone(),
+                    tag: hdr[4],
+                    tx: hdr.to_vec(),
+                    rx: vec![],
+                    ms: 0.0,
+                });
+            }
+            break;
+        };
         let mut f = hdr.to_vec();
         f.resize(super::frame::HEADER + len, 0);
         sock.set_read_timeout(Some(Duration::from_secs(2))).ok();
         if sock.read_exact(&mut f[super::frame::HEADER..]).is_err() {
-            return;
+            break;
         }
         sock.set_read_timeout(Some(Duration::from_millis(200))).ok();
+        let t0 = Instant::now();
         let out = process(&f);
-        if out.is_empty() || sock.write_all(&out).is_err() {
-            return;
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if external {
+            push_event(VEvent::Frame { peer: peer_str.clone(), tag, tx: f, rx: out.clone(), ms });
         }
+        if out.is_empty() || sock.write_all(&out).is_err() {
+            break;
+        }
+    }
+    if logged_conn {
+        push_event(VEvent::Disconnected(peer_str));
     }
 }
 
@@ -315,10 +377,27 @@ mod tests {
     fn firmware_over_tcp_all_roles() {
         let vb = VBoard::start(51900, Pg14::Low).unwrap();
         let mut c = Client::connect(&vb.addr(), Duration::from_secs(2)).unwrap();
+        set_studio_peer(c.local_addr());
+        let _ = take_events();
 
         let st = client::decode_status(&c.rpc(frame::TAG_GET_BLOCK_STATUS, &[])).unwrap();
         assert_eq!(st.parameters.get("board_role").map(String::as_str), Some("BU"));
         assert_eq!(st.parameters.get("board_kind").map(String::as_str), Some("stm32"));
+        assert!(take_events().is_empty(), "собственный клиент студии не попадает во внешние события");
+
+        let mut ext = Client::connect(&vb.addr(), Duration::from_secs(2)).unwrap();
+        let ext_req = pb::CommandRequest {
+            block_type: pb::BLOCK_BU,
+            device_id: "bu_controller_firmware".into(),
+            command_code: pb::CMD_READ,
+            payload: None,
+        };
+        let ext_r = client::decode_command(&ext.rpc(frame::TAG_SEND_COMMAND, &ext_req.encode_to_vec())).unwrap();
+        assert_eq!(ext_r.status, 1);
+        drop(ext);
+        let evs = take_events();
+        assert!(evs.iter().any(|e| matches!(e, VEvent::Connected(_))));
+        assert!(evs.iter().any(|e| matches!(e, VEvent::Frame { tag, .. } if *tag == frame::TAG_SEND_COMMAND)));
 
         let req = pb::CommandRequest {
             block_type: pb::BLOCK_BU,

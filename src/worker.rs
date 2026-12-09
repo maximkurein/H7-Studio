@@ -7,7 +7,7 @@ use crate::core::frame::{self, ReadData};
 use crate::core::openocd::{OcdConfig, OpenOcd};
 use crate::core::pb::{self, DeviceNode, GetBlockStatusResponse};
 use crate::core::serial::LogPort;
-use crate::core::vboard::{self, Pg14, Snapshot, VBoard};
+use crate::core::vboard::{self, Pg14, Snapshot, VBoard, VEvent};
 use eframe::egui;
 use prost::Message;
 use std::collections::VecDeque;
@@ -33,6 +33,7 @@ pub struct Txn {
     pub ms: f64,
     pub result: String,
     pub ok: bool,
+    pub external: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -50,6 +51,7 @@ pub struct CmdResult {
 pub enum LogSrc {
     Port,
     Virtual,
+    External,
 }
 
 #[derive(Clone, Debug)]
@@ -251,11 +253,13 @@ impl Io {
         if self.vb.is_some() && self.last_v.elapsed() > Duration::from_millis(100) {
             self.last_v = Instant::now();
             let lines = vboard::take_log();
+            let events = vboard::take_events();
             let snap = vboard::snapshot();
             let t = self.now();
             self.edit(|st| {
                 st.vsnap = Some(snap);
                 push_log(st, t, LogSrc::Virtual, lines);
+                push_vboard_events(st, t, events);
             });
         }
         let lines: Vec<String> = std::mem::take(&mut *self.log_sink.lock().unwrap_or_else(|e| e.into_inner()));
@@ -303,6 +307,7 @@ impl Io {
             }
             Job::Disconnect => {
                 self.client = None;
+                vboard::set_studio_peer(None);
                 self.edit(|st| {
                     st.link = None;
                     st.status = None;
@@ -311,6 +316,8 @@ impl Io {
             }
             Job::VStop => {
                 self.vb = None;
+                vboard::set_studio_peer(None);
+                let _ = vboard::take_events();
                 if self.client.as_ref().is_some_and(|c| c.addr.starts_with("127.0.0.1")) {
                     self.client = None;
                     self.edit(|st| {
@@ -409,8 +416,12 @@ impl Io {
 
     fn connect(&mut self, addr: &str, virt: bool, role: Option<Role>) {
         self.client = None;
+        vboard::set_studio_peer(None);
         match Client::connect(addr, self.timeout) {
             Ok(c) => {
+                if virt {
+                    vboard::set_studio_peer(c.local_addr());
+                }
                 self.client = Some(c);
                 let a = addr.to_string();
                 self.edit(|st| {
@@ -439,7 +450,17 @@ impl Io {
         let ex = c.rpc(tag, pb_req);
         let t = self.now();
         let (result, ok) = summarize(&ex);
-        let txn = Txn { t, tag, what: what.to_string(), tx: ex.tx.clone(), rx: ex.rx.clone(), ms: ex.ms, result, ok };
+        let txn = Txn {
+            t,
+            tag,
+            what: what.to_string(),
+            tx: ex.tx.clone(),
+            rx: ex.rx.clone(),
+            ms: ex.ms,
+            result,
+            ok,
+            external: false,
+        };
         self.edit(|st| {
             st.txns.push_back(txn);
             while st.txns.len() > 400 {
@@ -696,6 +717,9 @@ impl Io {
         let reopened = Client::connect(&addr, self.timeout);
         let ok = closed && reopened.is_ok();
         if let Ok(c) = reopened {
+            if self.st.lock().unwrap_or_else(|e| e.into_inner()).link_virtual {
+                vboard::set_studio_peer(c.local_addr());
+            }
             self.client = Some(c);
             let a = addr.clone();
             self.edit(|st| st.link = Some(a));
@@ -809,6 +833,67 @@ fn push_log(st: &mut State, t: f64, src: LogSrc, lines: Vec<String>) {
     }
     while st.log.len() > 5000 {
         st.log.pop_front();
+    }
+}
+
+fn describe_request(tag: u8, tx: &[u8]) -> String {
+    let body = if tx.len() >= frame::HEADER { &tx[frame::HEADER..] } else { &[] };
+    match tag {
+        frame::TAG_SEND_COMMAND => match pb::CommandRequest::decode(body) {
+            Ok(req) => {
+                let extra = match &req.payload {
+                    Some(pb::Payload::SetLedState(p)) => format!(" ({})", if p.state { "вкл" } else { "выкл" }),
+                    Some(pb::Payload::SetAttenuator(p)) => format!(" ({:.2} дБ)", p.attenuation_value_db),
+                    Some(pb::Payload::Generic(b)) if !b.is_empty() => format!(" [{}]", frame::hex(b)),
+                    _ => String::new(),
+                };
+                format!("{} {}{}", pb::cmd_name(req.command_code), req.device_id, extra)
+            }
+            Err(_) => "SendCommand (не разобран)".into(),
+        },
+        frame::TAG_GET_DEVICES => "GetDevices".into(),
+        frame::TAG_GET_BLOCK_STATUS => "GetBlockStatus".into(),
+        _ => format!("кадр 0x{tag:02x}"),
+    }
+}
+
+fn push_vboard_events(st: &mut State, t: f64, events: Vec<VEvent>) {
+    for ev in events {
+        match ev {
+            VEvent::Connected(peer) => {
+                push_log(st, t, LogSrc::External, vec![format!("NET: подключён внешний клиент {peer}")]);
+            }
+            VEvent::Disconnected(peer) => {
+                push_log(st, t, LogSrc::External, vec![format!("NET: отключён внешний клиент {peer}")]);
+            }
+            VEvent::Frame { peer, tag, tx, rx, ms } => {
+                let what = describe_request(tag, &tx);
+                let ex = Exchange {
+                    tag,
+                    tx: tx.clone(),
+                    rx: rx.clone(),
+                    ms,
+                    err: (rx.len() < frame::HEADER).then(|| "соединение закрыто (ошибка кадра)".into()),
+                };
+                let (result, ok) = summarize(&ex);
+                let line = format!("RPC [{peer}] {what} → {result} ({ms:.1} мс)");
+                push_log(st, t, LogSrc::External, vec![line]);
+                st.txns.push_back(Txn {
+                    t,
+                    tag,
+                    what: format!("[{peer}] {what}"),
+                    tx,
+                    rx,
+                    ms,
+                    result,
+                    ok,
+                    external: true,
+                });
+                while st.txns.len() > 400 {
+                    st.txns.pop_front();
+                }
+            }
+        }
     }
 }
 

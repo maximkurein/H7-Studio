@@ -11,11 +11,20 @@ pub struct St {
     pb: String,
     sel: Option<usize>,
     only_err: bool,
+    only_ext: bool,
+    hide_status: bool,
 }
 
 impl Default for St {
     fn default() -> Self {
-        St { tag: frame::TAG_GET_BLOCK_STATUS, pb: String::new(), sel: None, only_err: false }
+        St {
+            tag: frame::TAG_GET_BLOCK_STATUS,
+            pb: String::new(),
+            sel: None,
+            only_err: false,
+            only_ext: false,
+            hide_status: false,
+        }
     }
 }
 
@@ -25,7 +34,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         ui,
         &p,
         "Обмен",
-        "Кадр: [длина protobuf, 4 байта LE][тег][protobuf]. Длина без тега — как в прошивке и мосту ugctl-node.",
+        "Кадр: [длина protobuf, 4 байта LE][тег][protobuf]. Показывает обмены студии и внешние запросы к виртуальной плате (ugctl-node / UGCTL).",
     );
     card(ui, &p, "Свой кадр", |ui| {
         ui.horizontal(|ui| {
@@ -63,6 +72,8 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.checkbox(&mut st.only_err, "только ошибки");
+        ui.checkbox(&mut st.only_ext, "только внешние (EXT)");
+        ui.checkbox(&mut st.hide_status, "скрыть GetBlockStatus");
         if ui.button("Очистить").clicked() {
             sh.job(Job::ClearTxns);
             st.sel = None;
@@ -76,15 +87,23 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             }
             ui.end_row();
             for (i, t) in sh.st.txns.iter().enumerate().rev().take(200) {
-                if st.only_err && t.ok {
+                if (st.only_err && t.ok)
+                    || (st.only_ext && !t.external)
+                    || (st.hide_status && t.tag == frame::TAG_GET_BLOCK_STATUS)
+                {
                     continue;
                 }
                 ui.label(RichText::new(crate::fmt::clock(t.t)).monospace().small());
-                ui.label(RichText::new(format!("0x{:02x} {}", t.tag, t.what)).monospace());
+                ui.horizontal(|ui| {
+                    if t.external {
+                        badge(ui, &p, "EXT", p.clk);
+                    }
+                    ui.label(RichText::new(format!("0x{:02x} {}", t.tag, t.what)).monospace());
+                });
                 ui.label(format!("{:.1}", t.ms));
                 ui.label(RichText::new(&t.result).color(if t.ok { p.fg2 } else { p.err }));
                 if ui.small_button("байты").clicked() {
-                    st.sel = Some(i);
+                    st.sel = if st.sel == Some(i) { None } else { Some(i) };
                 }
                 ui.end_row();
                 if st.sel == Some(i) {
