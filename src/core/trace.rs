@@ -601,6 +601,7 @@ mod tests {
             result: "SUCCESS".into(),
             ok: true,
             external: true,
+            diff: None,
         };
         let steps = build_trace(&txn);
         assert_eq!(steps.len(), 5);

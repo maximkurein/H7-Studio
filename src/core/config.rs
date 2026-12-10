@@ -38,6 +38,12 @@ pub struct Config {
     pub write_guard: bool,
     /// Писать лог USART3 и журнал обмена в папку сеансов.
     pub record_session: bool,
+    /// Порт управления UGCTL Server Node (пусто — не спрашивать узел).
+    pub node_addr: String,
+    /// `control_token` узла, если задан.
+    pub node_token: String,
+    /// Сверять ответы настоящей платы с виртуальной (тот же код прошивки), как `--compare` у узла.
+    pub compare_virtual: bool,
 }
 
 impl Default for Config {
@@ -62,6 +68,9 @@ impl Default for Config {
             watch_ms: 1000,
             write_guard: true,
             record_session: true,
+            node_addr: super::node::DEFAULT_ADDR.into(),
+            node_token: String::new(),
+            compare_virtual: false,
         }
     }
 }

@@ -160,6 +160,8 @@ impl App {
         worker.send(Job::AutoReconnect(cfg.auto_reconnect));
         worker.send(Job::WatchMs(cfg.watch_ms));
         worker.send(Job::WatchSet(cfg.watch.clone()));
+        worker.send(Job::NodeCfg(cfg.node_addr.clone(), cfg.node_token.clone()));
+        worker.send(Job::Compare(cfg.compare_virtual));
         let shots = crate::shots::Shots::from_env();
         if cfg.record_session && shots.is_none() {
             worker.send(Job::Record(true));
@@ -172,6 +174,7 @@ impl App {
                 payload: Some(crate::core::pb::Payload::Generic(vec![1])),
             });
             worker.send(Job::Checks);
+            worker.send(Job::NodeLog(true));
             worker.send(Job::WatchMs(200));
             worker.send(Job::WatchSet(
                 ["bu_temperature_sensor_1", "bu_attenuator_sd", "bu_attenuator_output"].map(String::from).to_vec(),
@@ -261,6 +264,12 @@ impl App {
                 }
                 if c.watch_ms != self.sh.cfg.watch_ms {
                     self.worker.send(Job::WatchMs(c.watch_ms));
+                }
+                if c.node_addr != self.sh.cfg.node_addr || c.node_token != self.sh.cfg.node_token {
+                    self.worker.send(Job::NodeCfg(c.node_addr.clone(), c.node_token.clone()));
+                }
+                if c.compare_virtual != self.sh.cfg.compare_virtual {
+                    self.worker.send(Job::Compare(c.compare_virtual));
                 }
                 self.sh.cfg = *c;
                 self.sh.cfg.save();
@@ -394,6 +403,17 @@ impl App {
                     .clicked()
                     {
                         sh.act(Act::Go(View::Log));
+                    }
+                    if let Some(nb) = &sh.st.node {
+                        let run: Vec<&str> = nb.iter().filter(|b| b.state == "running").map(|b| b.name_ru()).collect();
+                        let holds = nb.iter().any(|b| Role::ALL.iter().any(|r| b.holds(sh.cfg.addr(*r))));
+                        let v = if run.is_empty() { "блоки стоят".to_string() } else { run.join(" ") };
+                        if chip(ui, &p, "Узел", &format!("{v}{}", if holds { " · держит плату" } else { "" }), !run.is_empty())
+                            .on_hover_text("UGCTL Server Node: управление — на Обзоре")
+                            .clicked()
+                        {
+                            sh.act(Act::Go(View::Overview));
+                        }
                     }
                     let swd = sh.st.swd.as_ref().map(|s| format!("{} · {}", s.desc, s.state));
                     if chip(ui, &p, "SWD", swd.as_deref().unwrap_or("нет"), swd.is_some()).clicked() {

@@ -156,7 +156,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             }
             ui.end_row();
             for (i, t) in sh.st.txns.iter().enumerate().rev().take(200) {
-                if (st.only_err && t.ok)
+                if (st.only_err && t.ok && t.diff.is_none())
                     || (st.only_ext && !t.external)
                     || (st.hide_status && t.tag == frame::TAG_GET_BLOCK_STATUS)
                 {
@@ -167,6 +167,9 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                 ui.horizontal(|ui| {
                     if t.external {
                         badge(ui, &p, "EXT", p.clk);
+                    }
+                    if let Some(d) = &t.diff {
+                        ui.label(RichText::new("≠ вирт.").small().color(p.err)).on_hover_text(d);
                     }
                     let req_txt = RichText::new(format!("0x{:02x} {}", t.tag, t.what)).monospace().color(if is_sel {
                         p.accent
@@ -226,6 +229,9 @@ fn show_trace_panel(ui: &mut egui::Ui, sh: &Shared, t: &crate::worker::Txn, fw_d
             }
             badge(ui, &p, if t.ok { "OK" } else { "ОШИБКА" }, if t.ok { p.ok } else { p.err });
             ui.label(RichText::new(&t.result).color(p.fg2));
+            if let Some(d) = &t.diff {
+                badge(ui, &p, &format!("≠ виртуальная плата: {d}"), p.err);
+            }
             if ui.small_button("§ .proto").on_hover_text("Открыть схему этого сообщения в справочнике .proto").clicked()
             {
                 let msg = match t.tag {

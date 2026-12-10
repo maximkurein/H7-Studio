@@ -4,6 +4,7 @@
 use crate::core::catalog::{self, reg, Role};
 use crate::core::client::{self, Client, Exchange};
 use crate::core::frame::{self, ReadData};
+use crate::core::node::{self, LogSub};
 use crate::core::openocd::{OcdConfig, OpenOcd};
 use crate::core::pb::{self, DeviceNode, GetBlockStatusResponse};
 use crate::core::serial::LogPort;
@@ -35,6 +36,8 @@ pub struct Txn {
     pub result: String,
     pub ok: bool,
     pub external: bool,
+    /// Расхождение с виртуальной платой (режим сверки).
+    pub diff: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -220,6 +223,15 @@ pub struct State {
     pub known: std::collections::HashMap<String, f64>,
     /// Последний ответ на команду по каждому устройству (для панелей «Процесс» и «Блок»).
     pub reads: std::collections::HashMap<String, CmdResult>,
+    /// UGCTL Server Node: блоки узла (если узел ответил) и ошибка опроса.
+    pub node: Option<Vec<node::BlockState>>,
+    pub node_err: Option<String>,
+    pub node_log: bool,
+    /// Плату держит блок узла (код блока), студия к ней не достучалась.
+    pub board_busy_node: Option<String>,
+    pub compare: bool,
+    /// Сколько ответов сверили и сколько разошлись.
+    pub compare_n: (u32, u32),
 }
 
 impl State {
@@ -292,6 +304,16 @@ pub enum Job {
     ClearWrites,
     /// Писать сеанс в файлы.
     Record(bool),
+    /// Адрес и токен порта управления UGCTL Server Node (пусто — не опрашивать).
+    NodeCfg(String, String),
+    /// Команда узлу: status / start / stop / restart, блок BU / BZ / BF или все.
+    NodeCmd(&'static str, Option<String>),
+    /// Подписаться на журнал команд узла (что UGCTL шлёт на плату через узел).
+    NodeLog(bool),
+    /// Остановить блок узла, который держит плату, и подключиться к ней: (блок, роль, адрес платы).
+    ReleaseFromNode(String, Role, String),
+    /// Сверять ответы настоящей платы с виртуальной.
+    Compare(bool),
 }
 
 pub struct Worker {
@@ -353,6 +375,15 @@ struct Io {
     last_flush: Instant,
     /// Обрыв ожидаем (проверка битого кадра): не считать его потерей связи.
     expect_close: bool,
+    node_addr: String,
+    node_token: String,
+    node_sub: Option<LogSub>,
+    node_sink: Arc<Mutex<Vec<String>>>,
+    node_blocks: Arc<Mutex<Option<Vec<node::BlockState>>>>,
+    last_node: Instant,
+    compare: bool,
+    /// Роль, под которую перезапущена теневая виртуальная плата для сверки.
+    shadow_role: Option<Role>,
 }
 
 impl Io {
@@ -381,6 +412,14 @@ impl Io {
             session: None,
             last_flush: Instant::now(),
             expect_close: false,
+            node_addr: String::new(),
+            node_token: String::new(),
+            node_sub: None,
+            node_sink: Arc::new(Mutex::new(vec![])),
+            node_blocks: Arc::new(Mutex::new(None)),
+            last_node: Instant::now() - Duration::from_secs(60),
+            compare: false,
+            shadow_role: None,
         }
     }
 
@@ -462,6 +501,7 @@ impl Io {
         if self.client.is_none() && self.auto_rc && self.want.is_some() && Instant::now() >= self.rc_next {
             self.try_reconnect();
         }
+        self.node_tick();
         if self.last_flush.elapsed() > Duration::from_secs(2) {
             self.last_flush = Instant::now();
             if let Some(ses) = &mut self.session {
@@ -889,6 +929,73 @@ impl Io {
             }),
             Job::Adjust { device, payload, requested, value } => self.adjust(&device, payload, requested, value),
             Job::ClearWrites => self.edit(|st| st.writes.clear()),
+            Job::NodeCfg(addr, token) => {
+                self.node_addr = addr;
+                self.node_token = token;
+                self.node_sub = None;
+                self.last_node = Instant::now() - Duration::from_secs(60);
+                self.edit(|st| {
+                    st.node = None;
+                    st.node_err = None;
+                    st.node_log = false;
+                });
+            }
+            Job::NodeCmd(cmd, block) => {
+                if self.node_addr.is_empty() {
+                    return;
+                }
+                match node::request(&self.node_addr, &self.node_token, cmd, block.as_deref()) {
+                    Ok(r) => {
+                        self.toast(if r.ok { Tone::Ok } else { Tone::Warn }, format!("Узел: {}", r.message));
+                        self.edit(|st| {
+                            st.node = Some(r.blocks);
+                            st.node_err = None;
+                        });
+                    }
+                    Err(e) => self.toast(Tone::Err, e),
+                }
+            }
+            Job::NodeLog(on) => {
+                self.node_sub = None;
+                if on && !self.node_addr.is_empty() {
+                    match LogSub::start(
+                        &self.node_addr,
+                        &self.node_token,
+                        self.node_sink.clone(),
+                        self.node_blocks.clone(),
+                    ) {
+                        Ok(s) => self.node_sub = Some(s),
+                        Err(e) => self.toast(Tone::Err, e),
+                    }
+                }
+                let on = self.node_sub.is_some();
+                self.edit(|st| st.node_log = on);
+            }
+            Job::ReleaseFromNode(block, role, addr) => {
+                self.busy(Some("останавливаю блок узла, чтобы освободить плату…"));
+                match node::request(&self.node_addr, &self.node_token, "stop", Some(&block)) {
+                    Ok(r) => {
+                        self.edit(|st| st.node = Some(r.blocks));
+                        // узел закрыл соединение с платой; прошивке нужно мгновение, чтобы принять новое
+                        std::thread::sleep(Duration::from_millis(400));
+                        self.busy(None);
+                        self.connect(&addr, false, Some(role));
+                    }
+                    Err(e) => {
+                        self.busy(None);
+                        self.toast(Tone::Err, e);
+                    }
+                }
+            }
+            Job::Compare(on) => {
+                self.compare = on && vboard::AVAILABLE;
+                self.shadow_role = None;
+                let c = self.compare;
+                self.edit(|st| {
+                    st.compare = c;
+                    st.compare_n = (0, 0);
+                });
+            }
             Job::Record(on) => {
                 if on && self.session.is_none() {
                     match Session::open() {
@@ -913,10 +1020,47 @@ impl Io {
 
     /// Подключение. `quiet` — попытка автопереподключения: без тоста об ошибке.
     fn connect_ex(&mut self, addr: &str, virt: bool, role: Option<Role>, quiet: bool) -> bool {
-        self.client = None;
-        vboard::set_studio_peer(None);
+        // адрес «своего» клиента нужен только виртуальной плате; подключение к настоящей его не трогает
+        if self.client.take().is_some() && self.st.lock().unwrap_or_else(|e| e.into_inner()).link_virtual || virt {
+            vboard::set_studio_peer(None);
+        }
         let timeout = if quiet { self.timeout.min(Duration::from_millis(800)) } else { self.timeout };
-        match Client::connect(addr, timeout) {
+        let probed = Client::connect(addr, timeout).and_then(|mut c| {
+            // прошивка обслуживает одного клиента: TCP примет и чужой занятый сервер, поэтому
+            // подключение считается состоявшимся только после ответа на GetBlockStatus
+            let ex = c.rpc(frame::TAG_GET_BLOCK_STATUS, &[]);
+            match ex.err {
+                None => Ok(c),
+                Some(e) => Err(format!("{addr}: TCP принят, но плата не отвечает ({e})")),
+            }
+        });
+        let busy_hint = |s: &Self, e: &str| -> (Option<String>, Option<String>) {
+            if virt || !e.contains("TCP принят") {
+                return (None, None);
+            }
+            let holder = s
+                .node_blocks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .or_else(|| s.st.lock().unwrap_or_else(|e| e.into_inner()).node.clone())
+                .and_then(|b| b.into_iter().find(|b| b.holds(addr)));
+            match holder {
+                Some(b) => (
+                    Some(format!(
+                        "Плату держит блок {} в UGCTL Server Node ({}). Прошивка обслуживает одного клиента за раз: остановите блок в узле — кнопка «Освободить плату» ниже.",
+                        b.name_ru(),
+                        b.backend
+                    )),
+                    Some(b.block),
+                ),
+                None => (
+                    Some("Плата приняла TCP, но не отвечает. Прошивка обслуживает одного клиента за раз: скорее всего, к ней уже подключены ugctl-node, UGCTL или другая H7 Studio.".into()),
+                    None,
+                ),
+            }
+        };
+        match probed {
             Ok(c) => {
                 if virt {
                     vboard::set_studio_peer(c.local_addr());
@@ -933,6 +1077,7 @@ impl Io {
                     st.status_err = None;
                     st.reconnect = None;
                     st.net_hint = None;
+                    st.board_busy_node = None;
                     let rc = if same && quiet {
                         st.link_q.reconnects + 1
                     } else if same {
@@ -962,14 +1107,22 @@ impl Io {
                 true
             }
             Err(e) => {
+                let (busy, by_node) = busy_hint(self, &e);
                 if quiet {
+                    if busy.is_some() {
+                        self.edit(|st| {
+                            st.net_hint = busy;
+                            st.board_busy_node = by_node;
+                        });
+                    }
                     return false;
                 }
-                let hint = if virt { None } else { net_hint(addr) };
+                let hint = busy.clone().or_else(|| if virt { None } else { net_hint(addr) });
                 self.edit(|st| {
                     st.link = None;
                     st.status_err = Some(e.clone());
                     st.net_hint = hint;
+                    st.board_busy_node = by_node;
                 });
                 self.toast(Tone::Err, format!("Нет связи: {e}"));
                 false
@@ -1081,6 +1234,89 @@ impl Io {
                     ),
                 );
             }
+        }
+    }
+
+    /// Теневая виртуальная плата для сверки: тот же код прошивки в той же роли, что настоящая.
+    /// Пока запущен сервер виртуальной платы, тень не трогаем — у них общее ядро.
+    fn shadow_sync(&mut self, role: Option<Role>) {
+        let real = !self.st.lock().unwrap_or_else(|e| e.into_inner()).link_virtual;
+        if !self.compare || !real || self.vb.is_some() {
+            self.shadow_role = None;
+            return;
+        }
+        if role.is_some() && role != self.shadow_role {
+            let pg = match role {
+                Some(Role::Bz) => Pg14::High,
+                Some(Role::Undefined) => Pg14::Bounce,
+                _ => Pg14::Low,
+            };
+            vboard::reset(pg);
+            let _ = vboard::take_log();
+            self.shadow_role = role;
+        }
+    }
+
+    /// Тот же кадр — в теневую виртуальную плату; `Some(описание)`, если ответы разошлись.
+    fn shadow_diff(&mut self, ex: &Exchange) -> Option<String> {
+        if !self.compare || self.shadow_role.is_none() || self.vb.is_some() {
+            return None;
+        }
+        let real = client::decode_command(ex).ok()?;
+        let vrx = vboard::process(&ex.tx);
+        let _ = vboard::take_log();
+        let vex = Exchange { tag: ex.tag, tx: ex.tx.clone(), rx: vrx, ms: 0.0, err: None };
+        let virt = match client::decode_command(&vex) {
+            Ok(v) => v,
+            Err(e) => return Some(format!("виртуальная плата: {e}")),
+        };
+        let req = pb::CommandRequest::decode(&ex.tx[frame::HEADER..]).ok()?;
+        compare_responses(&req.device_id, req.command_code, &real, &virt)
+    }
+
+    fn node_tick(&mut self) {
+        if self.node_addr.is_empty() {
+            return;
+        }
+        if let Some(sub) = &self.node_sub {
+            let err = sub.error.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(e) = err {
+                self.node_sub = None;
+                self.edit(|st| st.node_log = false);
+                self.toast(Tone::Warn, format!("Журнал узла: {e}"));
+            }
+        }
+        let lines: Vec<String> = std::mem::take(&mut *self.node_sink.lock().unwrap_or_else(|e| e.into_inner()));
+        let blocks = self.node_blocks.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if !lines.is_empty() || blocks.is_some() {
+            let t = self.now();
+            if let Some(ses) = &mut self.session {
+                for l in &lines {
+                    ses.log("N", l);
+                }
+            }
+            self.edit(|st| {
+                if let Some(b) = blocks {
+                    st.node = Some(b);
+                    st.node_err = None;
+                }
+                push_log(st, t, LogSrc::External, lines);
+            });
+        }
+        // без подписки — раз в 3 с короткий status (узла может не быть: отказ приходит сразу)
+        if self.node_sub.is_none() && self.last_node.elapsed() > Duration::from_secs(3) {
+            self.last_node = Instant::now();
+            let r = node::request(&self.node_addr, &self.node_token, "status", None);
+            self.edit(|st| match r {
+                Ok(r) => {
+                    st.node = Some(r.blocks);
+                    st.node_err = None;
+                }
+                Err(e) => {
+                    st.node = None;
+                    st.node_err = Some(e);
+                }
+            });
         }
     }
 
@@ -1198,6 +1434,7 @@ impl Io {
             ses.txn(&addr, what, ex.ms, ok, &result, &ex.tx, &ex.rx);
         }
         let link_ok = ex.err.is_none() || self.expect_close;
+        let diff = if tag == frame::TAG_SEND_COMMAND && ex.err.is_none() { self.shadow_diff(&ex) } else { None };
         let txn = Txn {
             t,
             tag,
@@ -1208,8 +1445,22 @@ impl Io {
             result,
             ok,
             external: false,
+            diff: diff.clone(),
         };
+        if let Some(d) = &diff {
+            let line = format!("≠ вирт.: {what}: {d}");
+            if let Some(ses) = &mut self.session {
+                ses.log("C", &line);
+            }
+        }
+        let compared = self.compare && tag == frame::TAG_SEND_COMMAND && ex.err.is_none() && self.shadow_role.is_some();
         self.edit(|st| {
+            if compared {
+                st.compare_n.0 += 1;
+                if diff.is_some() {
+                    st.compare_n.1 += 1;
+                }
+            }
             st.link_q.note(ex.ms, link_ok);
             st.txns.push_back(txn);
             while st.txns.len() > 400 {
@@ -1241,11 +1492,15 @@ impl Io {
         };
         let t = self.now();
         match client::decode_status(&ex) {
-            Ok(s) => self.edit(|st| {
-                st.status = Some(s);
-                st.status_err = None;
-                st.status_t = t;
-            }),
+            Ok(s) => {
+                let role = s.parameters.get("board_role").and_then(|r| Role::from_key(r));
+                self.shadow_sync(role);
+                self.edit(|st| {
+                    st.status = Some(s);
+                    st.status_err = None;
+                    st.status_t = t;
+                })
+            }
             Err(e) => self.edit(|st| st.status_err = Some(e)),
         }
     }
@@ -1712,6 +1967,7 @@ fn push_vboard_events(st: &mut State, t: f64, events: Vec<VEvent>) {
                     result,
                     ok,
                     external: true,
+                    diff: None,
                 });
                 while st.txns.len() > 400 {
                     st.txns.pop_front();
@@ -1975,10 +2231,105 @@ mod tests {
         }
     }
 
+    /// Плата занята другим клиентом (TCP принят, ответа нет), а узел сообщает, что её держит его блок БУ:
+    /// студия не считает это подключением и называет виновника.
+    #[test]
+    fn busy_board_held_by_node() {
+        use std::io::{BufRead, BufReader, Write};
+        let board = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let board_addr = board.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let mut keep = vec![];
+            for c in board.incoming().flatten() {
+                keep.push(c); // принимает и молчит, как прошивка, занятая другим клиентом
+            }
+        });
+        let nodel = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let node_addr = nodel.local_addr().unwrap().to_string();
+        let ba = board_addr.clone();
+        std::thread::spawn(move || {
+            for c in nodel.incoming().flatten() {
+                let mut r = BufReader::new(c.try_clone().unwrap());
+                let mut l = String::new();
+                let _ = r.read_line(&mut l);
+                let mut c = c;
+                let _ = writeln!(
+                    c,
+                    r#"{{"ok":true,"message":"ok","blocks":[{{"block":"BU","state":"running","port":50051,"backend":"Плата STM32 → {ba}","detail":""}}]}}"#
+                );
+            }
+        });
+        let w = Worker::spawn(egui::Context::default(), 300, 0);
+        w.send(Job::NodeCfg(node_addr, String::new()));
+        wait(&w, 5.0, "узел", |s| s.node.is_some());
+        w.send(Job::Connect(Role::Bu, board_addr));
+        let s = wait(&w, 5.0, "диагноз", |s| s.board_busy_node.is_some());
+        assert!(s.link.is_none());
+        assert_eq!(s.board_busy_node.as_deref(), Some("BU"));
+        assert!(s.net_hint.unwrap_or_default().contains("UGCTL Server Node"));
+    }
+
+    /// Сверка с виртуальной платой: одинаковый код прошивки — расхождений нет;
+    /// разный read_data — расхождение, но аптайм не сверяется.
+    #[test]
+    fn compare_with_virtual() {
+        let ok = pb::CommandResponse { status: 1, read_data: vec![1, 2], ..Default::default() };
+        let other = pb::CommandResponse { status: 1, read_data: vec![1, 3], ..Default::default() };
+        assert!(compare_responses("bu_attenuator_sd", pb::CMD_READ, &ok, &other).is_some());
+        assert!(compare_responses("bu_server_uptime", pb::CMD_READ, &ok, &other).is_none());
+        if !vboard::AVAILABLE {
+            return;
+        }
+        let _g = vboard::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let port = 51925;
+        let _vb = VBoard::start(port, Pg14::Low).unwrap();
+        let w = Worker::spawn(egui::Context::default(), 800, 0);
+        w.send(Job::Compare(true));
+        w.send(Job::Connect(Role::Bu, format!("127.0.0.1:{port}")));
+        wait(&w, 5.0, "подключение", |s| s.link.is_some() && !s.devices.is_empty());
+        adj(&w, "bu_attenuator_msv", 7.0);
+        cmd(&w, "bu_rfswitch_s3", pb::CMD_READ, None);
+        let s = wait(&w, 5.0, "сверка", |s| s.compare_n.0 >= 2);
+        assert_eq!(s.compare_n.1, 0, "{:?}", s.txns.iter().filter_map(|t| t.diff.clone()).collect::<Vec<_>>());
+    }
+
     #[test]
     fn values_print_short() {
         assert_eq!(fmt_value(10.0), "10");
         assert_eq!(fmt_value(10.25), "10.25");
         assert_eq!(fmt_value(-0.0), "0");
     }
+}
+
+/// Устройства, значения которых меняются сами по себе: их ответы с виртуальной платой не сверяем
+/// (как предупреждает HW_MIGRATION.md узла).
+fn volatile(id: &str) -> bool {
+    [
+        "uptime",
+        "time_sync",
+        "temperature",
+        "voltage",
+        "event_log",
+        "block_state",
+        "sd_detector",
+        "_serial",
+        "_ram",
+        "_rom",
+        "firmware",
+    ]
+    .iter()
+    .any(|k| id.contains(k))
+}
+
+fn compare_responses(id: &str, cmd: i32, real: &pb::CommandResponse, virt: &pb::CommandResponse) -> Option<String> {
+    if real.status != virt.status {
+        return Some(format!("статус {} ≠ {}", pb::status_name(real.status), pb::status_name(virt.status)));
+    }
+    if cmd != pb::CMD_READ && cmd != pb::CMD_WRITE || volatile(id) {
+        return None;
+    }
+    if real.read_data != virt.read_data {
+        return Some(format!("read_data {} ≠ {}", frame::hex(&real.read_data), frame::hex(&virt.read_data)));
+    }
+    None
 }

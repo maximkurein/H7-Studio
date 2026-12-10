@@ -8,6 +8,7 @@ pub mod config;
 pub mod editor;
 pub mod frame;
 pub mod h743;
+pub mod node;
 pub mod openocd;
 pub mod pb;
 pub mod proto_doc;

@@ -681,7 +681,13 @@ mod tests {
         let st = client::decode_status(&c.rpc(frame::TAG_GET_BLOCK_STATUS, &[])).unwrap();
         assert_eq!(st.parameters.get("board_role").map(String::as_str), Some("BU"));
         assert_eq!(st.parameters.get("board_kind").map(String::as_str), Some("stm32"));
-        assert!(take_events().is_empty(), "собственный клиент студии не попадает во внешние события");
+        // другие тесты могут дописать сюда отключение своих клиентов — смотрим только на свой адрес
+        let me = c.local_addr().map(|a| a.to_string()).unwrap_or_default();
+        let mine = |e: &VEvent| match e {
+            VEvent::Connected(p) | VEvent::Disconnected(p) => *p == me,
+            VEvent::Frame { peer, .. } => *peer == me,
+        };
+        assert!(!take_events().iter().any(mine), "собственный клиент студии не попадает во внешние события");
 
         let mut ext = Client::connect(&vb.addr(), Duration::from_secs(2)).unwrap();
         let ext_req = pb::CommandRequest {

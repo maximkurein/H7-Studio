@@ -37,6 +37,43 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared) {
             if let Some(h) = &sh.st.net_hint {
                 ui.add(egui::Label::new(RichText::new(h).small().color(p.warn)).wrap());
             }
+            if let Some(block) = &sh.st.board_busy_node {
+                let role = match block.as_str() {
+                    "BZ" => Role::Bz,
+                    _ => Role::Bu,
+                };
+                if ui
+                    .button(RichText::new(format!("⏏ Освободить плату: остановить {} в узле и подключиться", role.name())).color(p.warn))
+                    .on_hover_text("Блок узла закроет соединение с платой; UGCTL на это время потеряет этот блок. Запустить обратно — в карточке узла.")
+                    .clicked()
+                {
+                    sh.job(Job::ReleaseFromNode(block.clone(), role, sh.cfg.addr(role).to_string()));
+                }
+            }
+            if vboard::AVAILABLE {
+                let mut cmp = sh.cfg.compare_virtual;
+                if ui
+                    .checkbox(&mut cmp, "сверять ответы с виртуальной платой")
+                    .on_hover_text("Каждый запрос к настоящей плате параллельно исполняет тот же код прошивки в студии; расхождения статуса и read_data помечаются в «Обмене» (≠ вирт.), как --compare у ugctl-node. Аптайм, время, датчики не сверяются.")
+                    .changed()
+                {
+                    let mut c = sh.cfg.clone();
+                    c.compare_virtual = cmp;
+                    sh.act(Act::SaveCfg(Box::new(c)));
+                }
+                if sh.st.compare && !sh.st.link_virtual && sh.st.link.is_some() {
+                    let (n, bad) = sh.st.compare_n;
+                    if sh.st.vboard.is_some() {
+                        hint(ui, &p, "Сверка на паузе: остановите сервер виртуальной платы — у них общее ядро прошивки.");
+                    } else {
+                        ui.label(
+                            RichText::new(format!("сверено {n}, расхождений {bad}"))
+                                .small()
+                                .color(if bad > 0 { p.err } else { p.muted }),
+                        );
+                    }
+                }
+            }
             if sh.st.link.is_some() && !sh.st.link_virtual && ui.button("Отключиться").clicked() {
                 sh.job(Job::Disconnect);
             }
@@ -203,6 +240,8 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared) {
                 });
             }
         });
+        node_card(&mut c[1], sh);
+        c[1].add_space(8.0);
         card(&mut c[1], &p, "С чего начать", |ui| {
             let steps = [
                 ("1", "Без железа: «Виртуальная плата → Запустить», затем «Проверки → Запустить»."),
@@ -218,6 +257,73 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared) {
                 });
             }
             hint(ui, &p, "Подробно — START.md в репозитории прошивки H743ZI2.");
+        });
+    });
+}
+
+/// UGCTL Server Node: кто держит плату, запуск / остановка блоков узла, журнал команд UGCTL.
+fn node_card(ui: &mut egui::Ui, sh: &Shared) {
+    let p = sh.pal;
+    card(ui, &p, "UGCTL Server Node", |ui| {
+        if sh.cfg.node_addr.is_empty() {
+            hint(ui, &p, "Опрос узла выключен (адрес пуст в Настройках).");
+            return;
+        }
+        let Some(blocks) = &sh.st.node else {
+            ui.label(RichText::new(format!("узел {} не отвечает", sh.cfg.node_addr)).color(p.muted));
+            if let Some(e) = &sh.st.node_err {
+                hint(ui, &p, e);
+            }
+            hint(ui, &p, "Если узел на другом ПК — укажите его адрес в Настройках (порт управления 50050).");
+            return;
+        };
+        para(
+            ui,
+            &p,
+            "Прошивка обслуживает одного TCP-клиента: если блок узла ходит на плату, студия к ней не подключится, и наоборот.",
+        );
+        egui::Grid::new("node").striped(true).num_columns(4).spacing([12.0, 4.0]).show(ui, |ui| {
+            for b in blocks {
+                ui.label(RichText::new(b.name_ru()).strong());
+                let c = match b.state.as_str() {
+                    "running" => p.ok,
+                    "error" => p.err,
+                    "starting" => p.warn,
+                    _ => p.muted,
+                };
+                badge(ui, &p, b.state_ru(), c);
+                let holds_ours = Role::ALL.iter().any(|r| *r != Role::Undefined && b.holds(sh.cfg.addr(*r)));
+                ui.label(RichText::new(&b.backend).small().color(if holds_ours { p.warn } else { p.fg2 }))
+                    .on_hover_text(if b.detail.is_empty() {
+                        format!("порт {}", b.port)
+                    } else {
+                        format!("{} · порт {}", b.detail, b.port)
+                    });
+                ui.horizontal(|ui| {
+                    if b.state == "running" {
+                        if ui.small_button("■").on_hover_text("остановить блок узла").clicked() {
+                            sh.job(Job::NodeCmd("stop", Some(b.block.clone())));
+                        }
+                        if ui.small_button("⟲").on_hover_text("перезапустить").clicked() {
+                            sh.job(Job::NodeCmd("restart", Some(b.block.clone())));
+                        }
+                    } else if ui.small_button("▶").on_hover_text("запустить блок узла").clicked() {
+                        sh.job(Job::NodeCmd("start", Some(b.block.clone())));
+                    }
+                });
+                ui.end_row();
+            }
+        });
+        ui.horizontal(|ui| {
+            let mut on = sh.st.node_log;
+            if ui
+                .checkbox(&mut on, "журнал узла в лог")
+                .on_hover_text("Команды, которые UGCTL шлёт через узел (блок, клиент, устройство, статус, время), — в «Лог» с меткой NODE")
+                .changed()
+            {
+                sh.job(Job::NodeLog(on));
+            }
+            ui.label(RichText::new(&sh.cfg.node_addr).monospace().small().color(p.muted));
         });
     });
 }

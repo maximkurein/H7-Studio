@@ -57,6 +57,22 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             ui.label("Запись сеанса");
             ui.checkbox(&mut d.record_session, "лог USART3, обмен и журнал записей в файлы");
             ui.end_row();
+            ui.label("Сверка с виртуальной платой");
+            ui.checkbox(
+                &mut d.compare_virtual,
+                "каждый запрос к плате — и в код прошивки студии, расхождения в «Обмене»",
+            );
+            ui.end_row();
+            ui.label("UGCTL Server Node (порт управления)");
+            ui.add(
+                egui::TextEdit::singleline(&mut d.node_addr)
+                    .desired_width(220.0)
+                    .hint_text("127.0.0.1:50050, пусто — не опрашивать"),
+            );
+            ui.end_row();
+            ui.label("control_token узла");
+            ui.add(egui::TextEdit::singleline(&mut d.node_token).desired_width(220.0).password(true));
+            ui.end_row();
         });
         ui.horizontal(|ui| {
             hint(ui, &p, &format!("Папка сеансов: {}", crate::core::session::root().display()));
