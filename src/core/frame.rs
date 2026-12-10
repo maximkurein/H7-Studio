@@ -99,6 +99,20 @@ pub fn decode_read_data(rd: &[u8]) -> Option<ReadData> {
     Some(ReadData { block_id: rd[0], body, crc_ok, meaning })
 }
 
+/// Число из ответа конкретного устройства: процесс — float LE, ЛЗП и детектор СД — u16 BE,
+/// остальное — как `value_of`.
+pub fn value_for(id: &str, d: &ReadData) -> Option<f64> {
+    use super::catalog::{kind_of, Kind};
+    if kind_of(id) == Kind::Process && d.body.len() >= 4 {
+        let f = f32::from_le_bytes([d.body[0], d.body[1], d.body[2], d.body[3]]);
+        return f.is_finite().then_some(f as f64);
+    }
+    if (id.ends_with("_lzp") || id.ends_with("_sd_detector")) && d.body.len() >= 2 {
+        return Some(u16::from_be_bytes([d.body[0], d.body[1]]) as f64);
+    }
+    value_of(d)
+}
+
 /// Число из `read_data`, если его можно показать на графике: 1 байт или float BE.
 pub fn value_of(d: &ReadData) -> Option<f64> {
     match d.body.len() {

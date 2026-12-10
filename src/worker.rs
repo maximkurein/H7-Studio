@@ -218,6 +218,8 @@ pub struct State {
     pub net_hint: Option<String>,
     /// Последние прочитанные значения регулируемых устройств (аттенюаторы, ключи).
     pub known: std::collections::HashMap<String, f64>,
+    /// Последний ответ на команду по каждому устройству (для панелей «Процесс» и «Блок»).
+    pub reads: std::collections::HashMap<String, CmdResult>,
 }
 
 impl State {
@@ -1118,7 +1120,7 @@ impl Io {
             return self.toast(Tone::Warn, "Нет связи с платой");
         }
         let before = self.read_quiet(device).ok();
-        let (bv, bt) = read_value(&before);
+        let (bv, bt) = read_value(device, &before);
         let req = pb::CommandRequest {
             block_type: self.block_type(),
             device_id: device.to_string(),
@@ -1135,7 +1137,7 @@ impl Io {
             Err(e) => (0, e),
         };
         let after = if status == 1 { self.read_quiet(device).ok() } else { None };
-        let (av, at) = read_value(&after);
+        let (av, at) = read_value(device, &after);
         let rec = WriteRec {
             t: self.now(),
             device: device.to_string(),
@@ -1255,7 +1257,12 @@ impl Io {
                 .devices
                 .iter()
                 .map(|x| x.id.clone())
-                .filter(|id| matches!(catalog::kind_of(id), catalog::Kind::Db | catalog::Kind::OnOff))
+                .filter(|id| {
+                    matches!(
+                        catalog::kind_of(id),
+                        catalog::Kind::Db | catalog::Kind::OnOff | catalog::Kind::Code | catalog::Kind::Process
+                    )
+                })
                 .collect();
             self.edit(|st| {
                 st.devices = d.devices;
@@ -1266,7 +1273,7 @@ impl Io {
                 if self.client.is_none() {
                     break;
                 }
-                let (v, _) = read_value(&self.read_quiet(&id).ok());
+                let (v, _) = read_value(&id, &self.read_quiet(&id).ok());
                 if let Some(v) = v {
                     self.edit(|st| {
                         st.known.insert(id, v);
@@ -1302,7 +1309,23 @@ impl Io {
                 read_data: r.read_data,
                 ms: ex.ms,
             };
-            self.edit(|st| st.last_cmd = Some(res));
+            if res.status != 1 {
+                self.toast(
+                    Tone::Warn,
+                    format!("{} {device}: {} — {}", pb::cmd_name(cmd), pb::status_name(res.status), res.message),
+                );
+            }
+            self.edit(|st| {
+                if let (true, Some(v)) =
+                    (cmd == pb::CMD_READ, res.decoded.as_ref().and_then(|d| frame::value_for(device, d)))
+                {
+                    if !matches!(catalog::kind_of(device), catalog::Kind::Read | catalog::Kind::Hex) {
+                        st.known.insert(device.to_string(), v);
+                    }
+                }
+                st.reads.insert(device.to_string(), res.clone());
+                st.last_cmd = Some(res);
+            });
         }
     }
 
@@ -1726,11 +1749,11 @@ fn summarize(ex: &Exchange) -> (String, bool) {
     }
 }
 
-fn read_value(r: &Option<(pb::CommandResponse, f64)>) -> (Option<f64>, String) {
+fn read_value(id: &str, r: &Option<(pb::CommandResponse, f64)>) -> (Option<f64>, String) {
     match r {
         Some((resp, _)) if resp.status == 1 => match frame::decode_read_data(&resp.read_data) {
             Some(d) => {
-                let v = frame::value_of(&d);
+                let v = frame::value_for(id, &d);
                 (v, v.map(fmt_value).unwrap_or_else(|| frame::hex(&d.body)))
             }
             None => (None, frame::hex(&resp.read_data)),
@@ -1763,7 +1786,7 @@ fn apply_read(w: &mut WatchItem, res: &Result<(pb::CommandResponse, f64), String
             match frame::decode_read_data(&r.read_data) {
                 Some(d) => {
                     w.crc_ok = d.crc_ok;
-                    w.value = frame::value_of(&d);
+                    w.value = frame::value_for(&w.id, &d);
                     w.text = match w.value {
                         Some(v) => fmt_value(v),
                         None if !d.meaning.is_empty() => d.meaning.clone(),
@@ -1872,6 +1895,84 @@ mod tests {
             wait(&w, 10.0, "связь восстановлена", |s| s.link.is_some() && s.link_q.reconnects == 1);
         assert_eq!(s.link.as_deref(), Some(addr.as_str()));
         assert!(s.reconnect.is_none());
+    }
+
+    fn adj(w: &Worker, id: &str, v: f64) {
+        w.send(Job::Adjust {
+            device: id.into(),
+            payload: catalog::payload_for(id, v).unwrap(),
+            requested: v.to_string(),
+            value: Some(v),
+        });
+    }
+
+    fn cmd(w: &Worker, id: &str, cmd: i32, payload: Option<pb::Payload>) {
+        w.send(Job::Command { device: id.into(), cmd, payload });
+    }
+
+    /// Всё, что умеет UGCTL по протоколу, кроме памяти: коды, процесс, SYSTEM, BLOCK_STATE,
+    /// журнал событий и TIME_SYNC — против настоящего кода прошивки, роли БУ и БЗ.
+    #[test]
+    fn protocol_panels_bu_and_bz() {
+        use crate::core::blockinfo as bi;
+        if !vboard::AVAILABLE {
+            return;
+        }
+        let _g = vboard::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let port = 51923;
+        let addr = format!("127.0.0.1:{port}");
+        let w = Worker::spawn(egui::Context::default(), 800, 0);
+
+        // БУ: МКВЧ A1, процесс ослабления, SYSTEM, состояние блока
+        let vb = VBoard::start(port, Pg14::Low).unwrap();
+        w.send(Job::Connect(Role::Bu, addr.clone()));
+        wait(&w, 5.0, "БУ", |s| s.link.is_some() && !s.devices.is_empty());
+        adj(&w, "bu_mkvc_a1", 2.0);
+        adj(&w, "bu_block_attenuation", 75.5);
+        let s = wait(&w, 5.0, "две записи", |s| s.writes.len() >= 2);
+        for r in &s.writes {
+            assert_eq!(r.verified(), Some(true), "{} {:?} → {:?}", r.device, r.requested_v, r.readback);
+        }
+        let mut init = 60.0f32.to_le_bytes().to_vec();
+        init.extend(120.0f32.to_le_bytes());
+        init.extend(0.5f32.to_le_bytes());
+        cmd(&w, "bu_block_attenuation", pb::CMD_INIT, Some(pb::Payload::Generic(init)));
+        cmd(&w, "bu_block_attenuation", pb::CMD_READ, None);
+        let s = wait(&w, 5.0, "INIT", |s| s.known.get("bu_block_attenuation") == Some(&60.0));
+        assert_eq!(s.reads["bu_block_attenuation"].status, 1);
+        adj(&w, "bu_block_speed_direction", 5.0);
+        cmd(&w, "system_controller", pb::CMD_WRITE, Some(pb::Payload::Generic(vec![1])));
+        cmd(&w, "bu_block_state", pb::CMD_READ, None);
+        let s = wait(&w, 5.0, "BLOCK_STATE", |s| s.reads.contains_key("bu_block_state"));
+        let b = bi::block_state(&s.reads["bu_block_state"].decoded.as_ref().unwrap().body).unwrap();
+        assert!(b.status & 0x80 != 0, "READY");
+        assert!(b.status & 0x10 != 0, "BUSY после ПУСК");
+        cmd(&w, "system_controller", pb::CMD_WRITE, Some(pb::Payload::Generic(vec![0])));
+        cmd(&w, "bu_event_log", pb::CMD_READ, None);
+        let s = wait(&w, 5.0, "журнал", |s| s.reads.contains_key("bu_event_log"));
+        let (total, ev) = bi::event_log(&s.reads["bu_event_log"].decoded.as_ref().unwrap().body).unwrap();
+        assert!(total >= 1 && ev.iter().any(|e| e.code == 0x01), "BOOT в журнале");
+        cmd(&w, "bu_time_sync", pb::CMD_PARAM, Some(pb::Payload::Generic(bi::time_sync_payload(1_774_094_400_000))));
+        cmd(&w, "bu_time_sync", pb::CMD_READ, None);
+        let s = wait(&w, 5.0, "время", |s| s.reads.contains_key("bu_time_sync"));
+        let (_, _, ms) = bi::time_sync(&s.reads["bu_time_sync"].decoded.as_ref().unwrap().body).unwrap();
+        assert!((1_774_094_400_000..1_774_094_500_000).contains(&ms));
+        w.send(Job::Disconnect);
+        w.send(Job::ClearWrites);
+        drop(vb);
+        std::thread::sleep(Duration::from_millis(400));
+
+        // БЗ: ЛЗП (2 байта BE), МВОК, корректор АЧХ
+        let _vb = VBoard::start(port, Pg14::High).unwrap();
+        w.send(Job::Connect(Role::Bz, addr));
+        wait(&w, 5.0, "БЗ", |s| s.link.is_some() && s.devices.iter().any(|d| d.id == "bz_lzp"));
+        adj(&w, "bz_lzp", 700.0);
+        adj(&w, "bz_mvok_2", 9.0);
+        adj(&w, "bz_afc_corrector", 200.0);
+        let s = wait(&w, 5.0, "три записи БЗ", |s| s.writes.len() >= 3);
+        for r in &s.writes {
+            assert_eq!(r.verified(), Some(true), "{} {:?} → {:?}", r.device, r.requested_v, r.readback);
+        }
     }
 
     #[test]

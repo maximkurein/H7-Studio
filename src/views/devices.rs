@@ -15,11 +15,13 @@ pub struct St {
     on: bool,
     db: f32,
     hex: String,
+    code: u32,
+    pv: f32,
 }
 
 impl Default for St {
     fn default() -> Self {
-        St { sel: String::new(), filter: String::new(), on: true, db: 10.0, hex: String::new() }
+        St { sel: String::new(), filter: String::new(), on: true, db: 10.0, hex: String::new(), code: 0, pv: 50.0 }
     }
 }
 
@@ -62,6 +64,8 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                             Kind::OnOff => "R/W вкл",
                             Kind::Db => "R/W дБ",
                             Kind::Hex => "R/W hex",
+                            Kind::Code => "R/W код",
+                            Kind::Process => "процесс",
                         };
                         ui.horizontal(|ui| {
                             if ui.selectable_label(st.sel == *id, RichText::new(*id).monospace()).clicked() {
@@ -105,6 +109,15 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                             ui.add(egui::DragValue::new(&mut st.db).range(0.0..=180.0).speed(0.25).suffix(" дБ"));
                             Some(pb::Payload::SetAttenuator(pb::SetAttenuatorPayload { attenuation_value_db: st.db }))
                         }
+                        Kind::Code => {
+                            let (max, _, _) = catalog::code_spec(&id).unwrap_or((255, 1, ""));
+                            ui.add(egui::DragValue::new(&mut st.code).range(0..=max).prefix("код "));
+                            catalog::payload_for(&id, st.code as f64)
+                        }
+                        Kind::Process => {
+                            ui.add(egui::DragValue::new(&mut st.pv).speed(0.25).prefix("f32 LE "));
+                            catalog::payload_for(&id, st.pv as f64)
+                        }
                         _ => {
                             ui.label("generic_payload, hex:");
                             ui.add(egui::TextEdit::singleline(&mut st.hex).desired_width(180.0).hint_text("01 или 00 0a"));
@@ -119,6 +132,8 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                 hint(ui, &p, match kind {
                     Kind::Db => "SetAttenuatorPayload (поле 6). Подтвердить генератором и измерителем мощности.",
                     Kind::OnOff => "generic_payload = [0|1]; светодиод — SetLedStatePayload. Подтвердить на выходе ключа.",
+                    Kind::Code => catalog::code_spec(&id).map(|c| c.2).unwrap_or(""),
+                    Kind::Process => "float32 LE. Удобнее — панель «Процесс» на экране «Регулировка».",
                     _ => "Байты как ждёт обработчик в прошивке (ЛЗП — 2 байта кода, МВОК — 1 байт, генератор СД — 4).",
                 });
             }

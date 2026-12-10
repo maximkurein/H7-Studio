@@ -1,6 +1,7 @@
 //! Логика без UI: протокол платы, клиент TCP, виртуальная плата, лог, SWD, настройки,
 //! трасса команд в исходниках и справочная модель STM32H743.
 
+pub mod blockinfo;
 pub mod catalog;
 pub mod client;
 pub mod config;

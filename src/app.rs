@@ -176,6 +176,27 @@ impl App {
             worker.send(Job::WatchSet(
                 ["bu_temperature_sensor_1", "bu_attenuator_sd", "bu_attenuator_output"].map(String::from).to_vec(),
             ));
+            use crate::core::pb::{Payload, CMD_INIT, CMD_PARAM, CMD_READ, CMD_WRITE};
+            let mut init = 60.0f32.to_le_bytes().to_vec();
+            init.extend(120.0f32.to_le_bytes());
+            init.extend(0.5f32.to_le_bytes());
+            let ms = chrono::Utc::now().timestamp_millis() as u64;
+            for (dev, cmd, pl) in [
+                ("bu_block_attenuation", CMD_INIT, Some(Payload::Generic(init))),
+                ("bu_block_speed_direction", CMD_WRITE, Some(Payload::Generic(2.0f32.to_le_bytes().to_vec()))),
+                ("system_controller", CMD_WRITE, Some(Payload::Generic(vec![1]))),
+                ("bu_time_sync", CMD_PARAM, Some(Payload::Generic(crate::core::blockinfo::time_sync_payload(ms)))),
+                ("bu_block_state", CMD_READ, None),
+                ("bu_event_log", CMD_READ, None),
+                ("bu_time_sync", CMD_READ, None),
+                ("bu_server_uptime", CMD_READ, None),
+                ("bu_controller_firmware", CMD_READ, None),
+                ("bu_controller_serial", CMD_READ, None),
+                ("bu_block_attenuation", CMD_READ, None),
+                ("bu_block_speed_direction", CMD_READ, None),
+            ] {
+                worker.send(Job::Command { device: dev.into(), cmd, payload: pl });
+            }
             for (dev, db) in [("bu_attenuator_sd", 12.5), ("bu_attenuator_output", 20.0), ("bu_attenuator_sd", 14.0)] {
                 if let Some(payload) = crate::core::catalog::payload_for(dev, db) {
                     worker.send(Job::Adjust {

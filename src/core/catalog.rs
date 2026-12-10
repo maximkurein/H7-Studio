@@ -92,6 +92,10 @@ pub enum Kind {
     OnOff,
     /// ослабление в дБ: `SetAttenuatorPayload`
     Db,
+    /// целый код: ЛЗП, МВОК, МКВЧ, ЦАП АЧХ, ПОМ/ПрОМ (`generic_payload`, см. `code_spec`)
+    Code,
+    /// процесс: значение / скорость, float32 LE (`bu_block_attenuation`, `bz_block_delay`, `*_block_speed_direction`)
+    Process,
     /// сырые байты `generic_payload`
     Hex,
 }
@@ -114,6 +118,12 @@ pub fn kind_of(id: &str) -> Kind {
     }
     if id.contains("attenuator") {
         return Kind::Db;
+    }
+    if id.ends_with("_block_attenuation") || id.ends_with("_block_delay") || id.ends_with("_block_speed_direction") {
+        return Kind::Process;
+    }
+    if code_spec(id).is_some() {
+        return Kind::Code;
     }
     let onoff = ["rfswitch", "led", "fan", "lna", "amp_diag"];
     if onoff.iter().any(|k| id.contains(k)) {
@@ -140,6 +150,32 @@ pub fn att_spec(id: &str) -> (f32, f32, &'static str) {
     }
 }
 
+/// Кодовое устройство: (максимум, байт в payload, что это). Источник — `bu_devices.c` / `bz_devices.c`.
+pub fn code_spec(id: &str) -> Option<(u32, usize, &'static str)> {
+    if id.ends_with("_mkvc_a1") {
+        Some((3, 1, "МКВЧ A1: 2 бита на DD14+DD15 (b14..15)"))
+    } else if id.contains("_mvok_") {
+        Some((15, 1, "МВОК: 4 бита на DD10+DD11 (грубая задержка, шаг 2 м)"))
+    } else if id.ends_with("_lzp") {
+        Some((1023, 2, "ЛЗП PADL3-20: 10 бит на DD8+DD9 + строб LE (точная задержка)"))
+    } else if id.ends_with("_afc_corrector") {
+        Some((255, 1, "Корректор АЧХ: ЦАП 1272ПН3Т, 0–255 → 0–5 В"))
+    } else if id.contains("_pom_") || id.contains("_prom_") {
+        Some((255, 1, "Оптический модуль по RS-485 (MP2320): байт состояния"))
+    } else {
+        None
+    }
+}
+
+/// Диапазон процесса роли: (минимум, максимум, единица). Из `process.c`.
+pub fn process_limits(id: &str) -> (f32, f32, &'static str) {
+    if id.starts_with("bz_") {
+        (5.0, 10000.0, "м")
+    } else {
+        (50.0, 180.0, "дБ")
+    }
+}
+
 /// Значение к ближайшей ступени аттенюатора в пределах 0..max.
 pub fn att_snap(id: &str, db: f32) -> f32 {
     let (step, max, _) = att_spec(id);
@@ -159,6 +195,12 @@ pub fn payload_for(id: &str, value: f64) -> Option<super::pb::Payload> {
                 Payload::Generic(vec![on as u8])
             })
         }
+        Kind::Code => {
+            let (max, bytes, _) = code_spec(id)?;
+            let c = (value.round().max(0.0) as u32).min(max);
+            Some(Payload::Generic(if bytes == 2 { vec![(c >> 8) as u8, c as u8] } else { vec![c as u8] }))
+        }
+        Kind::Process => Some(Payload::Generic((value as f32).to_le_bytes().to_vec())),
         _ => None,
     }
 }
@@ -245,7 +287,7 @@ mod tests {
         assert_eq!(kind_of("bu_temperature_sensor_1"), Kind::Read);
         assert_eq!(kind_of("bu_attenuator_output"), Kind::Db);
         assert_eq!(kind_of("bu_rfswitch_s3"), Kind::OnOff);
-        assert_eq!(kind_of("bz_lzp"), Kind::Hex);
+        assert_eq!(kind_of("bu_sd_generator"), Kind::Hex);
         assert_eq!(kind_of("bu_controller_memory_init"), Kind::Hex);
     }
 
@@ -256,6 +298,14 @@ mod tests {
         assert_eq!(att_snap("bu_attenuator_input", 7.4), 7.0);
         assert_eq!(att_snap("bu_attenuator_sd", 1.03), 1.0);
         assert!(payload_for("bu_temperature_sensor_1", 1.0).is_none());
+        assert_eq!(kind_of("bz_lzp"), Kind::Code);
+        assert_eq!(kind_of("bz_pom_1"), Kind::Code);
+        assert_eq!(kind_of("bu_attenuator_pom"), Kind::Db);
+        assert_eq!(kind_of("bu_block_attenuation"), Kind::Process);
+        match payload_for("bz_lzp", 700.0) {
+            Some(super::super::pb::Payload::Generic(b)) => assert_eq!(b, vec![0x02, 0xbc]),
+            _ => panic!(),
+        }
     }
 
     #[test]
