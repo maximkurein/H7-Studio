@@ -31,14 +31,22 @@ typedef struct {
     char     reason[64];
 } vb_snapshot_t;
 
-void   vb_reset(uint8_t pg14_mode, uint32_t now_ms);
-void   vb_set_time(uint32_t now_ms);
-void   vb_step_10ms(void);
-size_t vb_process_frame(const uint8_t *in, size_t in_len, uint8_t *out, size_t out_cap);
-void   vb_snapshot(vb_snapshot_t *out);
-size_t vb_take_log(char *out, size_t cap);
-void   vb_set_temp_c(float c);
-void   vb_set_adc_raw(uint8_t ch, uint16_t raw);
-void   vb_set_pg14_live(uint8_t mode);
-void   vb_external_interrupt(void);
+#if defined(H7_VBOARD_DLL) && defined(_WIN32)
+#define VB_API __declspec(dllexport)
+#elif defined(H7_VBOARD_DLL)
+#define VB_API __attribute__((visibility("default")))
+#else
+#define VB_API
+#endif
+
+VB_API void   vb_reset(uint8_t pg14_mode, uint32_t now_ms);
+VB_API void   vb_set_time(uint32_t now_ms);
+VB_API void   vb_step_10ms(void);
+VB_API size_t vb_process_frame(const uint8_t *in, size_t in_len, uint8_t *out, size_t out_cap);
+VB_API void   vb_snapshot(vb_snapshot_t *out);
+VB_API size_t vb_take_log(char *out, size_t cap);
+VB_API void   vb_set_temp_c(float c);
+VB_API void   vb_set_adc_raw(uint8_t ch, uint16_t raw);
+VB_API void   vb_set_pg14_live(uint8_t mode);
+VB_API void   vb_external_interrupt(void);
 #endif

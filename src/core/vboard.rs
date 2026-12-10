@@ -3,11 +3,14 @@
 //! подключаются и студия, и `ugctl-node backend BU stm32 127.0.0.1:<порт>`.
 
 use super::catalog::Role;
+use std::ffi::{c_char, c_void, CString};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 pub const DEFAULT_PORT: u16 = 51051;
 
@@ -112,6 +115,9 @@ mod ffi {
     }
 }
 
+const EMBEDDED_VBOARD_H: &str = include_str!("../../vboard/vboard.h");
+const EMBEDDED_HAL_MOCK_C: &str = include_str!("../../vboard/hal_mock.c");
+
 pub const AVAILABLE: bool = cfg!(not(no_vboard));
 
 /// Папка прошивки, из которой собрана виртуальная плата.
@@ -119,99 +125,410 @@ pub fn fw_dir() -> Option<&'static str> {
     option_env!("H7_FW_DIR")
 }
 
+/// Результат горячей пересборки виртуальной платы из исходников `app/`.
+#[derive(Clone, Debug)]
+pub struct ReloadInfo {
+    pub gen: u32,
+    pub elapsed_ms: u64,
+    pub compiler: String,
+    pub built_mtime: u64,
+}
+
+static LIVE_GEN: AtomicU32 = AtomicU32::new(0);
+
+struct DynLib {
+    handle: *mut c_void,
+    path: PathBuf,
+}
+
+// SAFETY: хендл библиотеки используется только под мьютексом CORE.
+unsafe impl Send for DynLib {}
+
+#[cfg(windows)]
+mod os_dl {
+    use std::ffi::{c_char, c_void};
+    extern "system" {
+        pub fn LoadLibraryW(name: *const u16) -> *mut c_void;
+        pub fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+        pub fn FreeLibrary(module: *mut c_void) -> i32;
+    }
+}
+
+#[cfg(unix)]
+mod os_dl {
+    use std::ffi::{c_char, c_void};
+    pub const RTLD_NOW: i32 = 2;
+    extern "C" {
+        pub fn dlopen(filename: *const c_char, flag: i32) -> *mut c_void;
+        pub fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        pub fn dlclose(handle: *mut c_void) -> i32;
+    }
+}
+
+impl DynLib {
+    fn load(path: &Path) -> Result<Self, String> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            let h = unsafe { os_dl::LoadLibraryW(wide.as_ptr()) };
+            if h.is_null() {
+                return Err(format!("LoadLibraryW не загрузил {}", path.display()));
+            }
+            Ok(DynLib { handle: h, path: path.to_path_buf() })
+        }
+        #[cfg(unix)]
+        {
+            let cpath = CString::new(path.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
+            let h = unsafe { os_dl::dlopen(cpath.as_ptr(), os_dl::RTLD_NOW) };
+            if h.is_null() {
+                return Err(format!("dlopen не загрузил {}", path.display()));
+            }
+            Ok(DynLib { handle: h, path: path.to_path_buf() })
+        }
+    }
+
+    unsafe fn sym<T>(&self, name: &str) -> Result<T, String> {
+        let cname = CString::new(name).map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        let ptr = os_dl::GetProcAddress(self.handle, cname.as_ptr() as *const c_char);
+        #[cfg(unix)]
+        let ptr = os_dl::dlsym(self.handle, cname.as_ptr() as *const c_char);
+        if ptr.is_null() {
+            return Err(format!("в библиотеке не найден символ {name}"));
+        }
+        Ok(std::mem::transmute_copy(&ptr))
+    }
+}
+
+impl Drop for DynLib {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            #[cfg(windows)]
+            unsafe {
+                os_dl::FreeLibrary(self.handle);
+            }
+            #[cfg(unix)]
+            unsafe {
+                os_dl::dlclose(self.handle);
+            }
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+struct Api {
+    _lib: Option<DynLib>,
+    vb_reset: unsafe extern "C" fn(u8, u32),
+    vb_set_time: unsafe extern "C" fn(u32),
+    vb_step_10ms: unsafe extern "C" fn(),
+    vb_process_frame: unsafe extern "C" fn(*const u8, usize, *mut u8, usize) -> usize,
+    vb_snapshot: unsafe extern "C" fn(*mut Snapshot),
+    vb_take_log: unsafe extern "C" fn(*mut u8, usize) -> usize,
+    vb_set_temp_c: unsafe extern "C" fn(f32),
+    vb_external_interrupt: unsafe extern "C" fn(),
+}
+
+impl Api {
+    #[cfg(not(no_vboard))]
+    fn builtin() -> Self {
+        Api {
+            _lib: None,
+            vb_reset: ffi::vb_reset,
+            vb_set_time: ffi::vb_set_time,
+            vb_step_10ms: ffi::vb_step_10ms,
+            vb_process_frame: ffi::vb_process_frame,
+            vb_snapshot: ffi::vb_snapshot,
+            vb_take_log: ffi::vb_take_log,
+            vb_set_temp_c: ffi::vb_set_temp_c,
+            vb_external_interrupt: ffi::vb_external_interrupt,
+        }
+    }
+
+    fn from_lib(lib: DynLib) -> Result<Self, String> {
+        // SAFETY: сигнатуры C-функций строго соответствуют vboard/vboard.h.
+        unsafe {
+            Ok(Api {
+                vb_reset: lib.sym("vb_reset")?,
+                vb_set_time: lib.sym("vb_set_time")?,
+                vb_step_10ms: lib.sym("vb_step_10ms")?,
+                vb_process_frame: lib.sym("vb_process_frame")?,
+                vb_snapshot: lib.sym("vb_snapshot")?,
+                vb_take_log: lib.sym("vb_take_log")?,
+                vb_set_temp_c: lib.sym("vb_set_temp_c")?,
+                vb_external_interrupt: lib.sym("vb_external_interrupt")?,
+                _lib: Some(lib),
+            })
+        }
+    }
+}
+
 /// Код прошивки один на процесс (глобальные переменные C): всё идёт через этот замок.
-#[cfg(not(no_vboard))]
 struct Core {
+    api: Option<Api>,
     t0: Instant,
     log_tail: Vec<u8>,
 }
 
-#[cfg(not(no_vboard))]
 static CORE: Mutex<Option<Core>> = Mutex::new(None);
 
-#[cfg(not(no_vboard))]
-fn with_core<R>(f: impl FnOnce(&mut Core) -> R) -> R {
+fn with_core<R>(f: impl FnOnce(&mut Core, &Api) -> R) -> Option<R> {
     let mut g = CORE.lock().unwrap_or_else(|e| e.into_inner());
-    let c = g.get_or_insert_with(|| Core { t0: Instant::now(), log_tail: vec![] });
-    // SAFETY: вызовы C под замком CORE, по одному.
-    unsafe { ffi::vb_set_time(c.t0.elapsed().as_millis() as u32 + 1000) };
-    f(c)
+    let c = g.get_or_insert_with(|| {
+        #[cfg(not(no_vboard))]
+        let api = Some(Api::builtin());
+        #[cfg(no_vboard)]
+        let api = None;
+        Core { api, t0: Instant::now(), log_tail: vec![] }
+    });
+    let api_ptr: *const Api = c.api.as_ref()? as *const Api;
+    // SAFETY: `api` живёт внутри `c` и не заменяется во время `f`; вызовы C сериализованы мьютексом CORE.
+    unsafe {
+        ((*api_ptr).vb_set_time)(c.t0.elapsed().as_millis() as u32 + 1000);
+        Some(f(c, &*api_ptr))
+    }
 }
 
 /// Обработать кадр так, как его обработала бы плата.
 pub fn process(frame_in: &[u8]) -> Vec<u8> {
-    #[cfg(not(no_vboard))]
-    {
-        with_core(|_| {
-            let mut out = vec![0u8; 20 * 1024];
-            // SAFETY: буферы живы на время вызова, длины переданы честно.
-            let n = unsafe { ffi::vb_process_frame(frame_in.as_ptr(), frame_in.len(), out.as_mut_ptr(), out.len()) };
-            out.truncate(n);
-            out
-        })
-    }
-    #[cfg(no_vboard)]
-    {
-        let _ = frame_in;
-        vec![]
-    }
+    with_core(|_, api| {
+        let mut out = vec![0u8; 20 * 1024];
+        // SAFETY: буферы живы на время вызова, длины переданы честно.
+        let n = unsafe { (api.vb_process_frame)(frame_in.as_ptr(), frame_in.len(), out.as_mut_ptr(), out.len()) };
+        out.truncate(n);
+        out
+    })
+    .unwrap_or_default()
 }
 
 pub fn snapshot() -> Snapshot {
-    #[allow(unused_mut)]
     let mut s = Snapshot::default();
-    #[cfg(not(no_vboard))]
-    with_core(|_| unsafe { ffi::vb_snapshot(&mut s) });
+    let _ = with_core(|_, api| unsafe { (api.vb_snapshot)(&mut s) });
     s
 }
 
 /// Строки лога USART3 виртуальной платы, накопленные с прошлого вызова.
 pub fn take_log() -> Vec<String> {
-    #[cfg(not(no_vboard))]
-    {
-        with_core(|c| {
-            let mut buf = vec![0u8; 16384];
-            // SAFETY: буфер жив, cap = его длина.
-            let n = unsafe { ffi::vb_take_log(buf.as_mut_ptr(), buf.len()) };
-            c.log_tail.extend_from_slice(&buf[..n]);
-            let mut lines = vec![];
-            while let Some(i) = c.log_tail.iter().position(|&b| b == b'\n') {
-                let l: Vec<u8> = c.log_tail.drain(..=i).collect();
-                let s = String::from_utf8_lossy(&l).trim_end().to_string();
-                if !s.is_empty() {
-                    lines.push(s);
-                }
+    with_core(|c, api| {
+        let mut buf = vec![0u8; 16384];
+        // SAFETY: буфер жив, cap = его длина.
+        let n = unsafe { (api.vb_take_log)(buf.as_mut_ptr(), buf.len()) };
+        c.log_tail.extend_from_slice(&buf[..n]);
+        let mut lines = vec![];
+        while let Some(i) = c.log_tail.iter().position(|&b| b == b'\n') {
+            let l: Vec<u8> = c.log_tail.drain(..=i).collect();
+            let s = String::from_utf8_lossy(&l).trim_end().to_string();
+            if !s.is_empty() {
+                lines.push(s);
             }
-            lines
-        })
-    }
-    #[cfg(no_vboard)]
-    vec![]
+        }
+        lines
+    })
+    .unwrap_or_default()
 }
 
 pub fn set_temp(c: f32) {
-    #[cfg(not(no_vboard))]
-    with_core(|_| unsafe { ffi::vb_set_temp_c(c) });
-    #[cfg(no_vboard)]
-    let _ = c;
+    let _ = with_core(|_, api| unsafe { (api.vb_set_temp_c)(c) });
 }
 
 pub fn external_interrupt() {
-    #[cfg(not(no_vboard))]
-    with_core(|_| unsafe { ffi::vb_external_interrupt() });
+    let _ = with_core(|_, api| unsafe { (api.vb_external_interrupt)() });
 }
 
 /// Перезапуск виртуальной платы с перемычкой `pg14` (backup-регистры сохраняются).
 pub fn reset(pg14: Pg14) {
-    #[cfg(not(no_vboard))]
-    with_core(|c| unsafe { ffi::vb_reset(pg14.code(), c.t0.elapsed().as_millis() as u32 + 1000) });
-    #[cfg(no_vboard)]
-    let _ = pg14;
+    let _ = with_core(|c, api| unsafe { (api.vb_reset)(pg14.code(), c.t0.elapsed().as_millis() as u32 + 1000) });
 }
 
 fn step() {
-    #[cfg(not(no_vboard))]
-    with_core(|_| unsafe { ffi::vb_step_10ms() });
+    let _ = with_core(|_, api| unsafe { (api.vb_step_10ms)() });
+}
+
+fn collect_c_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            collect_c_files(&p, out);
+        } else if p.extension().is_some_and(|x| x == "c") && p.file_name().is_some_and(|n| n != "stm32h7_hal_port.c") {
+            out.push(p);
+        }
+    }
+}
+
+/// Пересобрать `app/` прошивки в динамическую библиотеку и горячо подменить виртуальную плату
+/// без перезапуска H7 Studio и без остановки TCP-сервера.
+pub fn rebuild_live(fw_dir: &Path, pg14: Pg14) -> Result<ReloadInfo, String> {
+    let t0 = Instant::now();
+    let app_dir = fw_dir.join("app");
+    if !app_dir.join("app_main.c").is_file() {
+        return Err(format!("В {} не найден app/app_main.c", fw_dir.display()));
+    }
+    let mut sources = Vec::new();
+    collect_c_files(&app_dir, &mut sources);
+    sources.sort();
+    if sources.is_empty() {
+        return Err("В папке app/ не найдено .c файлов".into());
+    }
+
+    let stage = std::env::temp_dir().join("h7-studio-vboard-live");
+    let obj_dir = stage.join("obj");
+    std::fs::create_dir_all(&obj_dir).map_err(|e| format!("mkdir {}: {e}", obj_dir.display()))?;
+    let vboard_h = stage.join("vboard.h");
+    let hal_mock_c = stage.join("hal_mock.c");
+    std::fs::write(&vboard_h, EMBEDDED_VBOARD_H).map_err(|e| e.to_string())?;
+    std::fs::write(&hal_mock_c, EMBEDDED_HAL_MOCK_C).map_err(|e| e.to_string())?;
+    sources.push(hal_mock_c);
+
+    let next_gen = LIVE_GEN.load(Ordering::Relaxed) + 1;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let ext = if cfg!(windows) {
+        "dll"
+    } else if cfg!(target_os = "macos") {
+        "dylib"
+    } else {
+        "so"
+    };
+    let out_lib = stage.join(format!("h7vboard_live_{next_gen}_{stamp}.{ext}"));
+
+    let compiler = compile_shared_lib(&app_dir, &stage, &obj_dir, &sources, &out_lib)?;
+
+    let dyn_lib = DynLib::load(&out_lib)?;
+    let new_api = Api::from_lib(dyn_lib)?;
+    let built_mtime = crate::core::editor::latest_app_mtime(fw_dir).unwrap_or(0);
+
+    {
+        let mut g = CORE.lock().unwrap_or_else(|e| e.into_inner());
+        let c = g.get_or_insert_with(|| Core { api: None, t0: Instant::now(), log_tail: vec![] });
+        c.api = Some(new_api);
+        c.log_tail.clear();
+        if let Some(api) = c.api.as_ref() {
+            unsafe {
+                (api.vb_reset)(pg14.code(), c.t0.elapsed().as_millis() as u32 + 1000);
+            }
+        }
+    }
+
+    LIVE_GEN.store(next_gen, Ordering::Relaxed);
+    Ok(ReloadInfo {
+        gen: next_gen,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+        compiler,
+        built_mtime,
+    })
+}
+
+fn compile_shared_lib(
+    app_dir: &Path,
+    stage: &Path,
+    obj_dir: &Path,
+    sources: &[PathBuf],
+    out_lib: &Path,
+) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let vcvars_candidates = [
+            r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat",
+            r"C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat",
+            r"C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat",
+            r"C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat",
+        ];
+        if let Some(vcvars) = vcvars_candidates.iter().find(|p| Path::new(p).is_file()) {
+            let rsp_path = stage.join("compile_dll.rsp");
+            let mut lines = vec![
+                "/nologo".to_string(),
+                "/LD".to_string(),
+                "/std:c11".to_string(),
+                "/O2".to_string(),
+                "/W3".to_string(),
+                "/DH7_VBOARD_DLL".to_string(),
+                "/D_CRT_SECURE_NO_WARNINGS".to_string(),
+                format!("/I\"{}\"", app_dir.display()),
+                format!("/I\"{}\"", stage.display()),
+                format!("/Fo\"{}/\"", obj_dir.display().to_string().replace('\\', "/")),
+                format!("/Fe\"{}\"", out_lib.display()),
+            ];
+            for s in sources {
+                lines.push(format!("\"{}\"", s.display()));
+            }
+            std::fs::write(&rsp_path, lines.join("\r\n")).map_err(|e| e.to_string())?;
+
+            let bat_path = stage.join("build_dll.bat");
+            let bat = format!(
+                "@echo off\r\ncall \"{vcvars}\" >nul\r\nif errorlevel 1 exit /b %errorlevel%\r\ncl.exe @\"{}\"\r\n",
+                rsp_path.display()
+            );
+            std::fs::write(&bat_path, bat).map_err(|e| e.to_string())?;
+
+            let out = Command::new("cmd.exe")
+                .arg("/C")
+                .arg(&bat_path)
+                .current_dir(stage)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("cmd.exe: {e}"))?;
+            if !out.status.success() {
+                let msg = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                return Err(format!("Ошибка компиляции MSVC cl.exe:\n{}", msg.trim()));
+            }
+            return Ok("MSVC cl.exe".into());
+        }
+
+        // Фолбэк: gcc / clang в PATH на Windows
+        for cc in ["gcc", "clang"] {
+            let tool = crate::core::config::find_tool(cc);
+            if tool.is_file() {
+                let mut cmd = Command::new(&tool);
+                cmd.args(["-shared", "-std=c11", "-O2", "-DH7_VBOARD_DLL"])
+                    .arg(format!("-I{}", app_dir.display()))
+                    .arg(format!("-I{}", stage.display()))
+                    .args(sources)
+                    .args(["-lm", "-o"])
+                    .arg(out_lib)
+                    .creation_flags(CREATE_NO_WINDOW);
+                let out = cmd.output().map_err(|e| format!("{cc}: {e}"))?;
+                if !out.status.success() {
+                    return Err(format!(
+                        "Ошибка компиляции {cc}:\n{}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
+                return Ok(cc.into());
+            }
+        }
+        Err("Не найден компилятор C (Visual Studio 2022 cl.exe / gcc / clang) для пересборки виртуальной платы.".into())
+    }
+
+    #[cfg(unix)]
+    {
+        let _ = obj_dir;
+        let cc = crate::core::config::find_tool("cc");
+        let mut cmd = Command::new(&cc);
+        cmd.args(["-shared", "-fPIC", "-std=c11", "-O2", "-DH7_VBOARD_DLL"])
+            .arg(format!("-I{}", app_dir.display()))
+            .arg(format!("-I{}", stage.display()))
+            .args(sources)
+            .args(["-lm", "-o"])
+            .arg(out_lib);
+        let out = cmd.output().map_err(|e| format!("cc: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "Ошибка компиляции cc:\n{}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok("cc".into())
+    }
 }
 
 /// События внешних клиентов (ugctl-node / UGCTL), подключённых к виртуальной плате.
@@ -440,5 +757,16 @@ mod tests {
         let r = client::decode_command(&c.rpc(frame::TAG_SEND_COMMAND, &w.encode_to_vec())).unwrap();
         assert_ne!(r.status, 1, "в UNDEFINED запись запрещена");
         assert!(take_log().iter().any(|l| l.contains("ROLE: UNDEFINED")));
+
+        // Проверка горячей пересборки виртуальной платы в DLL и обработки кадра после подмены
+        if let Some(dir) = fw_dir() {
+            let info = rebuild_live(Path::new(dir), Pg14::Low).expect("live DLL rebuild must succeed");
+            assert!(info.gen >= 1);
+            let st_live = client::decode_status(&c.rpc(frame::TAG_GET_BLOCK_STATUS, &[])).unwrap();
+            assert_eq!(st_live.parameters.get("board_role").map(String::as_str), Some("BU"));
+            let r_live = client::decode_command(&c.rpc(frame::TAG_SEND_COMMAND, &req.encode_to_vec())).unwrap();
+            assert_eq!(r_live.status, 1);
+            assert_eq!(r_live.read_data, vec![0x01, 0x01, 0x00, 0x01, 0x0b, 0x01, 0x1a, 0xfa, 0x74]);
+        }
     }
 }

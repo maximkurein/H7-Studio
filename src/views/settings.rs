@@ -63,6 +63,30 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         }
     });
     ui.add_space(8.0);
+    card(ui, &p, "Код прошивки и редактор Zed", |ui| {
+        egui::Grid::new("s3").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+            ui.label("Папка прошивки (пусто = авто)");
+            ui.add(
+                egui::TextEdit::singleline(&mut d.fw_dir)
+                    .desired_width(520.0)
+                    .hint_text(r"C:\Project\ProjectSTM32\STM32H743"),
+            );
+            ui.end_row();
+            ui.label("Редактор Zed (пусто = автопоиск)");
+            ui.add(
+                egui::TextEdit::singleline(&mut d.zed_exe)
+                    .desired_width(520.0)
+                    .hint_text("zed / путь к zed.exe"),
+            );
+            ui.end_row();
+        });
+        if let Some(found) = crate::core::editor::resolve_fw_dir(d) {
+            hint(ui, &p, &format!("Найдена прошивка: {}", found.display()));
+        } else {
+            hint(ui, &p, "Папка прошивки не найдена автоматически — укажите путь к STM32H743.");
+        }
+    });
+    ui.add_space(8.0);
     let mut reset = false;
     ui.horizontal(|ui| {
         if primary(ui, &p, "Сохранить").clicked() {

@@ -73,8 +73,17 @@ pub struct Check {
 pub struct SwdView {
     pub desc: String,
     pub state: String,
+    pub sim: bool,
     pub idcode: Option<u32>,
+    pub core_regs: Vec<(String, u32)>,
     pub regs: Vec<(String, u32, Option<u32>)>,
+    pub breaks: Vec<u32>,
+    pub disasm: Vec<String>,
+    /// (CFSR, HFSR, MMFAR, BFAR)
+    pub faults: Option<(u32, u32, u32, u32)>,
+    /// Последнее чтение произвольного адреса/регистра: (метка, адрес, слова).
+    pub mem_probe: Option<(String, u32, Vec<u32>)>,
+    pub console: Vec<String>,
     pub log: Vec<String>,
 }
 
@@ -86,6 +95,10 @@ pub struct State {
     pub link_role: Option<Role>,
     pub vboard: Option<(u16, Pg14)>,
     pub vsnap: Option<Snapshot>,
+    pub vboard_gen: u32,
+    pub vboard_built_mtime: u64,
+    pub vboard_last_build: Option<String>,
+    pub vboard_build_err: Option<String>,
     pub status: Option<GetBlockStatusResponse>,
     pub status_err: Option<String>,
     pub status_t: f64,
@@ -121,6 +134,8 @@ pub enum Job {
     VStop,
     /// Перезапуск виртуальной платы с другой перемычкой.
     VReset(Pg14),
+    /// Горячая пересборка `app/` в DLL и подмена виртуальной платы без перезапуска студии.
+    VRebuild(std::path::PathBuf, Pg14),
     VTemp(f32),
     VStopSignal,
     Status,
@@ -139,8 +154,15 @@ pub enum Job {
     LogOpen(String),
     LogClose,
     SwdStart(OcdConfig),
+    SwdSim,
     SwdStop,
     SwdCmd(&'static str),
+    SwdStep,
+    SwdBpSet(u32),
+    SwdBpClr(u32),
+    SwdReadFaults,
+    SwdReadMem(String, u32, u32),
+    SwdEval(String),
     SwdRead,
     ClearTxns,
     ClearLog,
@@ -297,7 +319,16 @@ impl Io {
                         Ok(v) => {
                             let p = v.port;
                             self.vb = Some(v);
-                            self.edit(|st| st.vboard = Some((p, pg14)));
+                            let init_mtime = vboard::fw_dir()
+                                .map(std::path::Path::new)
+                                .and_then(crate::core::editor::latest_app_mtime)
+                                .unwrap_or(0);
+                            self.edit(|st| {
+                                st.vboard = Some((p, pg14));
+                                if st.vboard_built_mtime == 0 {
+                                    st.vboard_built_mtime = init_mtime;
+                                }
+                            });
                         }
                         Err(e) => return self.toast(Tone::Err, e),
                     }
@@ -344,6 +375,46 @@ impl Io {
                 self.status(true);
                 self.devices();
                 self.toast(Tone::Info, format!("Виртуальная плата перезапущена: {}", pg14.label()));
+            }
+            Job::VRebuild(fw_dir, pg14) => {
+                self.busy(Some("пересборка виртуальной платы…"));
+                let active_pg14 = self.vb.as_ref().map(|v| v.pg14).unwrap_or(pg14);
+                match vboard::rebuild_live(&fw_dir, active_pg14) {
+                    Ok(info) => {
+                        let msg = format!(
+                            "Сборка #{} ({}, {:.2} с)",
+                            info.gen,
+                            info.compiler,
+                            info.elapsed_ms as f64 / 1000.0
+                        );
+                        let t = self.now();
+                        let lines = vboard::take_log();
+                        let snap = vboard::snapshot();
+                        self.edit(|st| {
+                            st.vboard_gen = info.gen;
+                            st.vboard_built_mtime = info.built_mtime;
+                            st.vboard_last_build = Some(msg.clone());
+                            st.vboard_build_err = None;
+                            st.vsnap = Some(snap);
+                            push_log(st, t, LogSrc::Virtual, vec![format!("=== LIVE RELOAD: {msg} ===")] );
+                            push_log(st, t, LogSrc::Virtual, lines);
+                        });
+                        if self.client.is_some() {
+                            self.status(true);
+                            self.devices();
+                        }
+                        self.toast(
+                            Tone::Ok,
+                            format!("Виртуальная плата обновлена ({msg}) — делайте новый запрос в UGCTL"),
+                        );
+                    }
+                    Err(err) => {
+                        let short = err.lines().take(2).collect::<Vec<_>>().join(" · ");
+                        self.edit(|st| st.vboard_build_err = Some(err));
+                        self.toast(Tone::Err, format!("Ошибка пересборки: {short}"));
+                    }
+                }
+                self.busy(None);
             }
             Job::VTemp(c) => vboard::set_temp(c),
             Job::VStopSignal => {
@@ -393,6 +464,48 @@ impl Io {
                 }
                 self.busy(None);
             }
+            Job::SwdSim => {
+                self.ocd = None;
+                let snap = vboard::snapshot();
+                let mut swd = SwdView {
+                    desc: "Симулятор SWD (виртуальная плата)".into(),
+                    state: "halted".into(),
+                    sim: true,
+                    idcode: Some((0x2003 << 16) | reg::DEV_ID_H743),
+                    core_regs: vec![
+                        ("pc".into(), 0x0800_1240),
+                        ("lr".into(), 0x0800_0F89),
+                        ("sp".into(), 0x2001_FF80),
+                        ("xPSR".into(), 0x6100_0000),
+                        ("msp".into(), 0x2001_FF80),
+                        ("psp".into(), 0x2400_4800),
+                        ("primask".into(), 0),
+                        ("basepri".into(), 0),
+                        ("control".into(), 2),
+                        ("r0".into(), snap.role as u32),
+                        ("r1".into(), snap.tick_ms),
+                        ("r2".into(), snap.bus_data_out as u32),
+                        ("r3".into(), snap.iwdg_kicks),
+                        ("r12".into(), 0),
+                    ],
+                    regs: sim_swd_regs(&snap),
+                    disasm: vec![
+                        "0x08001238: b510       push   {r4, lr}          ; app_step_10ms".into(),
+                        "0x0800123a: f7ff ff82  bl     0x08001142        ; hw_hal_tick_ms".into(),
+                        "0x0800123e: 4604       mov    r4, r0".into(),
+                        "0x08001240: f7ff ff99  bl     0x08001176        ; ugctl_dispatch_tick  <-- PC".into(),
+                        "0x08001244: 4620       mov    r0, r4".into(),
+                        "0x08001246: f7ff ffb1  bl     0x080011ac        ; ugctl_wdt_service".into(),
+                        "0x0800124a: bd10       pop    {r4, pc}".into(),
+                    ],
+                    faults: Some((0, 0, 0, 0)),
+                    log: vec!["Симулятор SWD подключён (данные GPIOF/GPIOG/LED берутся из виртуальной платы).".into()],
+                    ..Default::default()
+                };
+                swd.console.push("Симулятор SWD активен. Регистры периферии обновляются из виртуальной платы.".into());
+                self.edit(|st| st.swd = Some(swd));
+                self.toast(Tone::Info, "Запущен симулятор SWD (без ST-Link)");
+            }
             Job::SwdStop => {
                 self.ocd = None;
                 self.edit(|st| st.swd = None);
@@ -404,6 +517,162 @@ impl Io {
                         self.toast(Tone::Err, format!("OpenOCD {c}: {e}"));
                     }
                     self.swd_read();
+                } else {
+                    self.edit(|st| {
+                        if let Some(s) = &mut st.swd {
+                            if s.sim {
+                                s.state = if c == "halt" { "halted".into() } else { "running".into() };
+                                if c == "reset run" {
+                                    if let Some(pc) = s.core_regs.iter_mut().find(|r| r.0 == "pc") {
+                                        pc.1 = 0x0800_1238;
+                                    }
+                                }
+                                s.console.push(format!("> {c}  →  {}", s.state));
+                            }
+                        }
+                    });
+                }
+            }
+            Job::SwdStep => {
+                if let Some(o) = &mut self.ocd {
+                    if o.state() != "halted" {
+                        let _ = o.eval("halt");
+                    } else if let Err(e) = o.eval("step") {
+                        self.toast(Tone::Err, format!("OpenOCD step: {e}"));
+                    }
+                    self.swd_read();
+                } else {
+                    let snap = vboard::snapshot();
+                    self.edit(|st| {
+                        if let Some(s) = &mut st.swd {
+                            if s.sim {
+                                s.state = "halted".into();
+                                if let Some(pc) = s.core_regs.iter_mut().find(|r| r.0 == "pc") {
+                                    pc.1 = if pc.1 >= 0x0800_124a { 0x0800_1238 } else { pc.1 + 2 };
+                                }
+                                s.regs = sim_swd_regs(&snap);
+                                s.console.push("> step (симулятор)".into());
+                            }
+                        }
+                    });
+                }
+            }
+            Job::SwdBpSet(addr) => {
+                let a = addr & !1;
+                if let Some(o) = &mut self.ocd {
+                    match o.eval(&format!("bp 0x{a:08x} 2 hw")) {
+                        Ok(_) => {
+                            self.edit(|st| {
+                                if let Some(s) = &mut st.swd {
+                                    if !s.breaks.contains(&a) {
+                                        s.breaks.push(a);
+                                    }
+                                }
+                            });
+                            self.toast(Tone::Ok, format!("Точка останова: 0x{a:08x}"));
+                        }
+                        Err(e) => self.toast(Tone::Err, format!("bp 0x{a:08x}: {e}")),
+                    }
+                } else {
+                    self.edit(|st| {
+                        if let Some(s) = &mut st.swd {
+                            if s.sim && !s.breaks.contains(&a) {
+                                s.breaks.push(a);
+                                s.console.push(format!("> bp 0x{a:08x} (симулятор)"));
+                            }
+                        }
+                    });
+                }
+            }
+            Job::SwdBpClr(addr) => {
+                let a = addr & !1;
+                if let Some(o) = &mut self.ocd {
+                    let _ = o.eval(&format!("rbp 0x{a:08x}"));
+                }
+                self.edit(|st| {
+                    if let Some(s) = &mut st.swd {
+                        s.breaks.retain(|&x| x != a);
+                    }
+                });
+            }
+            Job::SwdReadFaults => {
+                if let Some(o) = &mut self.ocd {
+                    match o.read_words(0xE000_ED28, 5) {
+                        Ok(w) => {
+                            let f = (w[0], w[1], w[3], w[4]);
+                            self.edit(|st| {
+                                if let Some(s) = &mut st.swd {
+                                    s.faults = Some(f);
+                                }
+                            });
+                            self.toast(Tone::Info, format!("CFSR=0x{:08x} HFSR=0x{:08x}", f.0, f.1));
+                        }
+                        Err(e) => self.toast(Tone::Err, format!("Чтение CFSR/HFSR: {e}")),
+                    }
+                } else {
+                    self.edit(|st| {
+                        if let Some(s) = &mut st.swd {
+                            if s.sim {
+                                s.faults = Some((0, 0, 0, 0));
+                            }
+                        }
+                    });
+                    self.toast(Tone::Info, "Симулятор: CFSR=0x00000000 HFSR=0x00000000 (сбоев нет)");
+                }
+            }
+            Job::SwdReadMem(label, addr, count) => {
+                let cnt = count.clamp(1, 16);
+                if let Some(o) = &mut self.ocd {
+                    match o.read_words(addr, cnt) {
+                        Ok(words) => self.edit(|st| {
+                            if let Some(s) = &mut st.swd {
+                                s.mem_probe = Some((label, addr, words));
+                            }
+                        }),
+                        Err(e) => self.toast(Tone::Err, format!("Чтение 0x{addr:08x}: {e}")),
+                    }
+                } else {
+                    let snap = vboard::snapshot();
+                    let val = sim_swd_regs(&snap)
+                        .into_iter()
+                        .find(|(_, a, _)| *a == addr)
+                        .and_then(|(_, _, v)| v)
+                        .unwrap_or(0);
+                    self.edit(|st| {
+                        if let Some(s) = &mut st.swd {
+                            if s.sim {
+                                s.mem_probe = Some((label, addr, vec![val]));
+                            }
+                        }
+                    });
+                }
+            }
+            Job::SwdEval(cmd) => {
+                let trimmed = cmd.trim().to_string();
+                if trimmed.is_empty() {
+                    return;
+                }
+                if let Some(o) = &mut self.ocd {
+                    let res = o.capture(&trimmed).unwrap_or_else(|e| format!("ERR: {e}"));
+                    self.edit(|st| {
+                        if let Some(s) = &mut st.swd {
+                            s.console.push(format!("> {trimmed}"));
+                            for line in res.lines().take(30) {
+                                s.console.push(line.to_string());
+                            }
+                            if s.console.len() > 200 {
+                                let drop_n = s.console.len() - 150;
+                                s.console.drain(..drop_n);
+                            }
+                        }
+                    });
+                    self.swd_read();
+                } else {
+                    self.edit(|st| {
+                        if let Some(s) = &mut st.swd {
+                            s.console.push(format!("> {trimmed} (нет подключения OpenOCD)"));
+                        }
+                    });
                 }
             }
             Job::SwdRead => self.swd_read(),
@@ -814,17 +1083,52 @@ impl Io {
         ];
         let regs: Vec<(String, u32, Option<u32>)> =
             list.iter().map(|(n, a)| (n.to_string(), *a, o.read_words(*a, 1).ok().map(|v| v[0]))).collect();
+        let mut core_regs = Vec::new();
+        let mut disasm = Vec::new();
+        if state == "halted" {
+            if let Ok(cr) = o.core_regs() {
+                if let Some((_, pc)) = cr.iter().find(|r| r.0 == "pc") {
+                    let base = pc.saturating_sub(8) & !1;
+                    if let Ok(txt) = o.capture(&format!("arm disassemble 0x{base:08x} 20 thumb")) {
+                        disasm = txt.lines().map(str::to_string).collect();
+                    }
+                }
+                core_regs = cr;
+            }
+        }
         let log = o.log_tail(40);
         self.edit(|st| {
             if let Some(s) = &mut st.swd {
                 s.state = state;
                 s.idcode = idcode;
                 s.regs = regs;
+                if !core_regs.is_empty() {
+                    s.core_regs = core_regs;
+                }
+                if !disasm.is_empty() {
+                    s.disasm = disasm;
+                }
                 s.log = log;
             }
         });
         let _ = catalog::reg::DEV_ID_H743;
     }
+}
+
+fn sim_swd_regs(snap: &Snapshot) -> Vec<(String, u32, Option<u32>)> {
+    let g_idr = ((snap.raw_level as u32 & 1) << 14) | ((snap.bus_dir_write as u32 & 1) << 15);
+    let b_odr = (snap.leds[0] as u32 & 1) | ((snap.leds[1] as u32 & 1) << 14);
+    let e_odr = (snap.leds[2] as u32 & 1) << 1;
+    vec![
+        ("RCC_RSR — причина сброса".into(), reg::RCC_RSR, Some(1 << 23)),
+        ("GPIOG_IDR — PG14 перемычка, PG0..8 стробы".into(), reg::GPIOG_IDR, Some(g_idr)),
+        ("GPIOG_ODR".into(), reg::GPIOG_ODR, Some(g_idr)),
+        ("GPIOF_ODR — шина PF0..15".into(), reg::GPIOF_ODR, Some(snap.bus_data_out as u32)),
+        ("GPIOF_IDR".into(), reg::GPIOF_IDR, Some(snap.bus_data_out as u32)),
+        ("GPIOB_ODR — LD1 PB0, LD2 PB14".into(), reg::GPIOB_ODR, Some(b_odr)),
+        ("GPIOE_ODR — LD3 PE1".into(), reg::GPIOE_ODR, Some(e_odr)),
+        ("DBGMCU_IDCODE".into(), reg::DBGMCU_IDCODE, Some((0x2003 << 16) | reg::DEV_ID_H743)),
+    ]
 }
 
 fn push_log(st: &mut State, t: f64, src: LogSrc, lines: Vec<String>) {

@@ -12,7 +12,28 @@ fn main() {
     println!("cargo:rerun-if-env-changed=H7_FW_DIR");
     println!("cargo:rerun-if-changed=vboard");
     vboard();
+    embed_proto();
     icon();
+}
+
+fn embed_proto() {
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    let mut proto = String::new();
+    let mut opts = String::new();
+    if let Some(fw) = fw_dir() {
+        let p = fw.join("app").join("proto").join("device_control.proto");
+        let o = fw.join("app").join("proto").join("device_control.options");
+        if p.is_file() {
+            println!("cargo:rerun-if-changed={}", p.display());
+            proto = fs::read_to_string(&p).unwrap_or_default();
+        }
+        if o.is_file() {
+            println!("cargo:rerun-if-changed={}", o.display());
+            opts = fs::read_to_string(&o).unwrap_or_default();
+        }
+    }
+    fs::write(out_dir.join("embedded_device_control.proto"), proto).expect("write embedded proto");
+    fs::write(out_dir.join("embedded_device_control.options"), opts).expect("write embedded options");
 }
 
 fn fw_dir() -> Option<PathBuf> {

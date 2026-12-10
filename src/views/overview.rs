@@ -2,6 +2,7 @@
 
 use crate::app::{Act, Shared, View};
 use crate::core::catalog::Role;
+use crate::core::editor;
 use crate::core::vboard::{self, Pg14};
 use crate::widgets::*;
 use crate::worker::Job;
@@ -9,10 +10,11 @@ use eframe::egui::{self, RichText};
 
 pub fn show(ui: &mut egui::Ui, sh: &Shared) {
     let p = sh.pal;
+    let fw_dir = editor::resolve_fw_dir(&sh.cfg);
     h1(ui, &p, "Обзор", "Плата по Ethernet (nanopb-TCP), лог по ST-Link VCP, отладка по SWD. Без железа — виртуальная плата на коде прошивки.");
     ui.columns(3, |c| {
         card(&mut c[0], &p, "Настоящая плата", |ui| {
-            para(ui, &p, "Mac: Ethernet вручную 192.168.1.10 / 255.255.255.0. Адрес задаёт перемычка PG14.");
+            para(ui, &p, "Windows / Mac: Ethernet вручную 192.168.1.10 / 255.255.255.0. Адрес задаёт перемычка PG14.");
             ui.add_space(4.0);
             for r in Role::ALL {
                 ui.horizontal(|ui| {
@@ -29,7 +31,9 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared) {
                 return;
             }
             para(ui, &p, "Тот же код app/ прошивки, что на плате, поверх модели HAL. Слушает 127.0.0.1 — к ней подключается и ugctl-node.");
-            if let Some(dir) = vboard::fw_dir() {
+            if let Some(dir) = fw_dir.as_deref() {
+                hint(ui, &p, &format!("прошивка: {}", dir.display()));
+            } else if let Some(dir) = vboard::fw_dir() {
                 hint(ui, &p, &format!("прошивка: {dir}"));
             }
             ui.add_space(4.0);
@@ -46,7 +50,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared) {
                     }
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if sh.st.vboard.is_none() {
                     if primary(ui, &p, &format!("▶ Запустить на :{}", sh.cfg.vboard_port)).clicked() {
                         sh.connect_virtual();
@@ -62,7 +66,22 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared) {
                         sh.job(Job::VStop);
                     }
                 }
+                if let Some(root) = &fw_dir {
+                    if ui
+                        .add_enabled(sh.st.busy.is_none(), egui::Button::new("⟳ Пересобрать из кода"))
+                        .on_hover_text("Перекомпилировать app/*.c и горячо обновить виртуальную плату без перезапуска студии")
+                        .clicked()
+                    {
+                        sh.job(Job::VRebuild(root.clone(), sh.cfg.vboard_pg14));
+                    }
+                    if ui.button("Zed").on_hover_text("Открыть папку прошивки в Zed").clicked() {
+                        sh.act(Act::OpenDirZed(root.clone()));
+                    }
+                }
             });
+            if let Some(msg) = &sh.st.vboard_last_build {
+                badge(ui, &p, msg, p.ok);
+            }
             if let Some((port, _)) = sh.st.vboard {
                 hint(ui, &p, &format!("ugctl-node backend BU stm32 127.0.0.1:{port} --compare"));
             }

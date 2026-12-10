@@ -1,104 +1,839 @@
-//! SWD через OpenOCD (stm32h7x): состояние ядра, причина сброса, PG14, светодиоды.
+//! SWD-отладка (в стиле Pill Studio): управление ядром Cortex-M7 через OpenOCD или
+//! встроенный симулятор, дерево исходников и функций с вкладками файлов, регистры и стек,
+//! дизассемблер + консоль OpenOCD, диагностика сбоя (CFSR/HFSR) и чтение регистров/адресов.
 
-use crate::app::Shared;
+use crate::app::{Act, Shared};
 use crate::core::catalog::{self, reg};
+use crate::core::editor;
+use crate::core::openocd::cfsr_ru;
 use crate::fmt::bin_groups;
+use crate::theme::mix;
 use crate::widgets::*;
 use crate::worker::Job;
 use eframe::egui::{self, RichText};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
-pub fn show(ui: &mut egui::Ui, sh: &Shared) {
-    let p = sh.pal;
-    h1(ui, &p, "SWD", "OpenOCD + ST-Link на NUCLEO (CN1). Регистры читаются без остановки ядра. Тот же OpenOCD отдаёт GDB :3333 для VS Code / CubeIDE.");
-    let Some(s) = &sh.st.swd else {
-        ui.horizontal(|ui| {
-            if primary(ui, &p, "Подключить SWD").clicked() {
-                sh.job(Job::SwdStart(sh.cfg.ocd.clone()));
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Pane {
+    #[default]
+    Sources,
+    Registers,
+    Disassembly,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum TreeMode {
+    #[default]
+    Files,
+    Functions,
+}
+
+#[derive(Default)]
+struct FolderNode {
+    folders: BTreeMap<String, FolderNode>,
+    files: Vec<String>,
+}
+
+struct OpenTab {
+    rel: String,
+    lines: Vec<String>,
+    err: Option<String>,
+    highlight: Option<usize>,
+    scroll: bool,
+}
+
+#[derive(Clone)]
+struct FnItem {
+    name: String,
+    rel: String,
+    line: usize,
+}
+
+#[derive(Default)]
+pub struct St {
+    help: bool,
+    pane: Pane,
+    tree_mode: TreeMode,
+    query: String,
+    bp_input: String,
+    mem_input: String,
+    console_input: String,
+    root: Option<PathBuf>,
+    tree: FolderNode,
+    all_files: Vec<String>,
+    funcs: Vec<FnItem>,
+    tabs: Vec<OpenTab>,
+    active_tab: Option<usize>,
+    /// Прошлый снимок регистров ядра для подсветки изменившихся значений.
+    seen_regs: Vec<(String, u32)>,
+    prev_regs: Vec<(String, u32)>,
+    /// Последний открытый в Zed PC (чтобы не дёргать Zed на каждом кадре).
+    last_zed_pc: Option<u32>,
+}
+
+impl St {
+    fn ensure_scanned(&mut self, root: &Path) {
+        if self.root.as_deref() == Some(root) {
+            return;
+        }
+        self.rescan(root);
+    }
+
+    fn rescan(&mut self, root: &Path) {
+        self.tree = FolderNode::default();
+        self.all_files.clear();
+        self.funcs.clear();
+
+        fn walk(base: &Path, dir: &Path, node: &mut FolderNode, all: &mut Vec<String>, funcs: &mut Vec<FnItem>) {
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            let mut entries: Vec<_> = rd.flatten().collect();
+            entries.sort_by_key(|e| e.file_name());
+            for e in entries {
+                let p = e.path();
+                let name = e.file_name().to_string_lossy().into_owned();
+                if p.is_dir() {
+                    if name.starts_with('.') || matches!(name.to_ascii_lowercase().as_str(), "build" | "target" | "debug" | "release") {
+                        continue;
+                    }
+                    let mut child = FolderNode::default();
+                    walk(base, &p, &mut child, all, funcs);
+                    if !child.files.is_empty() || !child.folders.is_empty() {
+                        node.folders.insert(name, child);
+                    }
+                } else if p.extension().and_then(|s| s.to_str()).is_some_and(|x| matches!(x, "c" | "h" | "proto" | "options" | "ld" | "s" | "ioc"))
+                    || name.eq_ignore_ascii_case("Makefile")
+                    || name.eq_ignore_ascii_case("CMakeLists.txt")
+                    || name.eq_ignore_ascii_case("version.json")
+                {
+                    if let Ok(rel) = p.strip_prefix(base) {
+                        let rel_s = rel.to_string_lossy().replace('\\', "/");
+                        if rel_s.ends_with(".c") {
+                            index_c_functions(&p, &rel_s, funcs);
+                        }
+                        all.push(rel_s.clone());
+                        node.files.push(rel_s);
+                    }
+                }
             }
-            ui.label(
-                RichText::new(format!("{} {}", sh.cfg.ocd.exe, sh.cfg.ocd.args.join(" ")))
-                    .monospace()
-                    .small()
-                    .color(p.muted),
-            );
+        }
+
+        walk(root, root, &mut self.tree, &mut self.all_files, &mut self.funcs);
+        self.funcs.sort_by(|a, b| a.name.cmp(&b.name));
+        self.root = Some(root.to_path_buf());
+
+        if self.tabs.is_empty() {
+            if let Some(first) = self
+                .all_files
+                .iter()
+                .find(|f| f == &"app/app_main.c")
+                .or_else(|| self.all_files.iter().find(|f| f.ends_with("dispatch.c")))
+                .or_else(|| self.all_files.first())
+                .cloned()
+            {
+                self.open_tab(root, &first, None);
+            }
+        } else {
+            for t in &mut self.tabs {
+                reload_tab(root, t);
+            }
+        }
+    }
+
+    fn open_tab(&mut self, root: &Path, rel: &str, line: Option<usize>) {
+        if let Some(pos) = self.tabs.iter().position(|t| t.rel == rel) {
+            self.active_tab = Some(pos);
+            if line.is_some() {
+                self.tabs[pos].highlight = line;
+                self.tabs[pos].scroll = true;
+            }
+            return;
+        }
+        let mut tab = OpenTab {
+            rel: rel.to_string(),
+            lines: Vec::new(),
+            err: None,
+            highlight: line,
+            scroll: line.is_some(),
+        };
+        reload_tab(root, &mut tab);
+        self.tabs.push(tab);
+        self.active_tab = Some(self.tabs.len() - 1);
+    }
+}
+
+fn reload_tab(root: &Path, tab: &mut OpenTab) {
+    let full = root.join(&tab.rel);
+    match std::fs::read_to_string(&full) {
+        Ok(text) => {
+            tab.lines = text.lines().map(|l| l.replace('\t', "    ")).collect();
+            tab.err = None;
+        }
+        Err(e) => {
+            tab.lines.clear();
+            tab.err = Some(format!("{}: {e}", full.display()));
+        }
+    }
+}
+
+fn index_c_functions(path: &Path, rel: &str, out: &mut Vec<FnItem>) {
+    let Ok(txt) = std::fs::read_to_string(path) else { return };
+    for (idx, line) in txt.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('/')
+            || trimmed.starts_with('*')
+            || trimmed.starts_with('#')
+            || trimmed.starts_with("if")
+            || trimmed.starts_with("for")
+            || trimmed.starts_with("while")
+            || trimmed.starts_with("switch")
+            || trimmed.starts_with("return")
+            || trimmed.ends_with(';')
+        {
+            continue;
+        }
+        if !line.starts_with(' ') && !line.starts_with('\t') && trimmed.contains('(') && (trimmed.contains('{') || trimmed.ends_with(')')) {
+            if let Some(before) = trimmed.split('(').next() {
+                if let Some(name) = before.split_whitespace().last() {
+                    let clean = name.trim_start_matches('*');
+                    if clean.len() >= 3 && clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                        out.push(FnItem { name: clean.to_string(), rel: rel.to_string(), line: idx + 1 });
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
+    let p = sh.pal;
+    let fw_dir = editor::resolve_fw_dir(&sh.cfg);
+    if let Some(root) = fw_dir.as_deref() {
+        st.ensure_scanned(root);
+    }
+
+    let swd_connected = sh.st.swd.is_some();
+    let swd_state = sh.st.swd.as_ref().map(|s| s.state.as_str()).unwrap_or("");
+    let halted = swd_state == "halted";
+    let running = swd_state == "running";
+
+    // Отслеживаем изменившиеся регистры ядра
+    if let Some(s) = &sh.st.swd {
+        if st.seen_regs != s.core_regs {
+            if !st.seen_regs.is_empty() {
+                st.prev_regs.clone_from(&st.seen_regs);
+            }
+            st.seen_regs.clone_from(&s.core_regs);
+        }
+        // Автооткрытие в Zed при остановке (если включён чекбокс)
+        if sh.cfg.zed_follow && halted {
+            let pc = s.core_regs.iter().find(|r| r.0 == "pc").map(|r| r.1);
+            if pc.is_some() && pc != st.last_zed_pc {
+                st.last_zed_pc = pc;
+                if let Some(tab) = st.active_tab.and_then(|i| st.tabs.get(i)) {
+                    sh.act(Act::OpenZed(tab.rel.clone(), tab.highlight.map(|n| n.to_string())));
+                }
+            }
+        }
+    }
+
+    // Горячие клавиши F5/F6/F9/F10/F11/Shift+F5
+    if sh.st.busy.is_none() {
+        let keys: Vec<(bool, egui::Key)> = ui.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } if !modifiers.ctrl && !modifiers.command => {
+                        Some((modifiers.shift, *key))
+                    }
+                    _ => None,
+                })
+                .collect()
         });
-        hint(ui, &p, "Нужен OpenOCD (brew install open-ocd) или из STM32CubeIDE; путь и аргументы — в Настройках.");
-        return;
-    };
-    ui.horizontal(|ui| {
-        badge(ui, &p, &s.state, if s.state == "running" { p.ok } else { p.warn });
-        if let Some(id) = s.idcode {
-            let dev = id & 0xFFF;
-            let ok = dev == reg::DEV_ID_H743;
-            badge(
+        for (shift, key) in keys {
+            match (shift, key) {
+                (false, egui::Key::F5) if !swd_connected => sh.job(Job::SwdStart(sh.cfg.ocd.clone())),
+                (false, egui::Key::F5) if halted => sh.job(Job::SwdCmd("resume")),
+                (true, egui::Key::F5) if swd_connected => sh.job(Job::SwdStop),
+                (false, egui::Key::F6) if swd_connected && !halted => sh.job(Job::SwdCmd("halt")),
+                (false, egui::Key::F10) | (false, egui::Key::F11) if swd_connected => sh.job(Job::SwdStep),
+                (false, egui::Key::F9) if swd_connected => {
+                    if let Some(addr) = parse_addr(&st.bp_input) {
+                        sh.job(Job::SwdBpSet(addr));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    h1(
+        ui,
+        &p,
+        "SWD-отладка",
+        "Шаг идёт по инструкциям и исходнику. F5 продолжить, F6 пауза, F10/F11 шаг, F9 точка останова, Shift+F5 отключить. OpenOCD также отдаёт GDB :3333.",
+    );
+
+    let help_lbl = if st.help { "✕ Скрыть описание SWD" } else { "ℹ Что такое SWD и как это работает" };
+    if ui.button(help_lbl).clicked() {
+        st.help = !st.help;
+    }
+    if st.help {
+        ui.add_space(6.0);
+        card(ui, &p, "Что такое SWD и как это работает на NUCLEO-H743ZI2", |ui| {
+            para(
                 ui,
                 &p,
-                &format!(
-                    "DEV_ID 0x{dev:03x} rev 0x{:04x}{}",
-                    id >> 16,
-                    if ok { " · STM32H743" } else { " · не H743!" }
-                ),
-                if ok { p.ok } else { p.err },
+                "SWD (Serial Wire Debug) — двухпроводной отладочный интерфейс ARM Cortex-M (SWDIO = PA13, SWCLK = PA14 + GND и NRST). \
+                 На плате NUCLEO-H743ZI2 встроенный отладчик ST-LINK/V3E подключён к USB CN1 и одновременно даёт:\n\
+                 • SWD-отладку через OpenOCD (TCL-порт :6667 для H7 Studio и GDB-порт :3333 для VS Code / CubeIDE);\n\
+                 • виртуальный COM-порт ST-Link VCP (USART3 PD8/PD9, 115200 8N1) для текстового лога.\n\
+                 Регистры периферии (RCC_RSR, GPIOG_IDR, GPIOF_ODR) читаются по SWD на лету без остановки ядра. \
+                 Для проверки сторожа IWDG1 (шаг 10 START.md): нажмите «Пауза F6», подождите > 2 с и нажмите «Продолжить F5» — плата перезапустится, а RCC_RSR покажет IWDG1.",
             );
-        }
-        for (label, cmd) in [("Стоп", "halt"), ("Пуск", "resume"), ("Сброс", "reset run")] {
-            if ui.button(label).clicked() {
-                sh.job(Job::SwdCmd(cmd));
+        });
+    }
+
+    // Полоса свежести прошивки
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        if let Some(root) = &fw_dir {
+            let dirty = editor::latest_app_mtime(root)
+                .is_some_and(|m| sh.st.vboard_built_mtime > 0 && m > sh.st.vboard_built_mtime);
+            let txt = if dirty {
+                format!("⚠ Исходники в {} изменены после последней сборки виртуальной платы", root.display())
+            } else {
+                format!("✓ Исходники прошивки: {} · {}", root.display(), if swd_connected { "SWD подключён" } else { "плата не сверена: нет ST-Link" })
+            };
+            ui.label(RichText::new(txt).small().color(if dirty { p.warn } else { p.muted }));
+            if dirty && sh.st.vboard.is_some() && ui.small_button("⟳ Пересобрать виртуальную плату").clicked() {
+                sh.job(Job::VRebuild(root.clone(), sh.cfg.vboard_pg14));
             }
-        }
-        if ui.button("⟳ Прочитать").clicked() {
-            sh.job(Job::SwdRead);
-        }
-        if ui.button("Отключить").clicked() {
-            sh.job(Job::SwdStop);
+        } else {
+            hint(ui, &p, "Папка прошивки не найдена — укажите путь на экране «Настройки».");
         }
     });
-    hint(ui, &p, "«Стоп» дольше 2 с — проверка сторожа (START.md, шаг 10): после «Пуск» плата перезапустится, RCC_RSR покажет IWDG1.");
+    ui.add_space(4.0);
+
+    // Карточка управления отладчиком (как на скриншоте Pill Studio)
+    card(ui, &p, "", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            if let Some(s) = &sh.st.swd {
+                let (lbl, col) = if s.sim {
+                    (format!("симулятор · {}", s.state), p.clk)
+                } else if halted {
+                    ("остановлено".into(), p.warn)
+                } else if running {
+                    ("выполняется".into(), p.ok)
+                } else {
+                    (s.state.clone(), p.muted)
+                };
+                badge(ui, &p, &lbl, col);
+                if let Some(id) = s.idcode {
+                    let dev = id & 0xFFF;
+                    let ok = dev == reg::DEV_ID_H743;
+                    badge(
+                        ui,
+                        &p,
+                        &format!("DEV_ID 0x{dev:03x}{}", if ok { " · H743" } else { " · не H743!" }),
+                        if ok { p.ok } else { p.err },
+                    );
+                }
+                if ui.button("Отключить").clicked() {
+                    sh.job(Job::SwdStop);
+                }
+            } else {
+                badge(ui, &p, "нет связи", p.muted);
+                if primary(ui, &p, "Подключить ST-Link").clicked() {
+                    sh.job(Job::SwdStart(sh.cfg.ocd.clone()));
+                }
+                if ui
+                    .button("Симулятор")
+                    .on_hover_text("Запустить режим SWD-симулятора поверх виртуальной платы (без физического ST-Link)")
+                    .clicked()
+                {
+                    sh.job(Job::SwdSim);
+                }
+            }
+
+            let on = swd_connected && sh.st.busy.is_none();
+            if ui.add_enabled(on && !halted, egui::Button::new("Пауза  F6")).clicked() {
+                sh.job(Job::SwdCmd("halt"));
+            }
+            if ui.add_enabled(on && halted, egui::Button::new("Продолжить  F5")).clicked() {
+                sh.job(Job::SwdCmd("resume"));
+            }
+            if ui.add_enabled(on, egui::Button::new("Сброс")).clicked() {
+                sh.job(Job::SwdCmd("reset run"));
+            }
+            if ui.add_enabled(on, egui::Button::new("В функцию  F11")).clicked() {
+                sh.job(Job::SwdStep);
+            }
+            if ui.add_enabled(on, egui::Button::new("Строка  F10")).clicked() {
+                sh.job(Job::SwdStep);
+            }
+            if ui.add_enabled(on, egui::Button::new("Выйти  Shift+F11")).clicked() {
+                sh.job(Job::SwdStep);
+            }
+            if on && ui.button("⟳").on_hover_text("Прочитать регистры сейчас").clicked() {
+                sh.job(Job::SwdRead);
+            }
+        });
+
+        ui.add_space(4.0);
+        let mut zed_follow = sh.cfg.zed_follow;
+        if ui
+            .checkbox(&mut zed_follow, "Открывать Zed при остановке")
+            .on_hover_text("При остановке ядра открывать активный файл и строку в редакторе Zed")
+            .changed()
+        {
+            let mut c = sh.cfg.clone();
+            c.zed_follow = zed_follow;
+            sh.act(Act::SaveCfg(Box::new(c)));
+        }
+        if !swd_connected {
+            hint(
+                ui,
+                &p,
+                "Не подключено. Подключите NUCLEO-H743ZI2 к USB ST-LINK (CN1) или нажмите «Симулятор». Если ST-Link молчит — включите «подключение под сбросом (NRST)» в Настройках.",
+            );
+        }
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut st.bp_input)
+                    .desired_width(290.0)
+                    .hint_text("адрес: 0x08001234 (для HW breakpoint)"),
+            );
+            let parsed = parse_addr(&st.bp_input);
+            if ui.add_enabled(swd_connected && parsed.is_some(), egui::Button::new("Точка останова")).clicked() {
+                if let Some(a) = parsed {
+                    sh.job(Job::SwdBpSet(a));
+                }
+            }
+            if let Some(s) = &sh.st.swd {
+                for &bp in &s.breaks {
+                    if ui.small_button(format!("● 0x{bp:08x} ×")).on_hover_text("Снять точку останова").clicked() {
+                        sh.job(Job::SwdBpClr(bp));
+                    }
+                }
+            }
+        });
+    });
+
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut st.pane, Pane::Sources, "Исходники");
+        ui.selectable_value(&mut st.pane, Pane::Registers, "Регистры и стек");
+        ui.selectable_value(&mut st.pane, Pane::Disassembly, "Дизассемблер");
+    });
     ui.add_space(6.0);
-    ui.columns(2, |c| {
-        card(&mut c[0], &p, "Регистры", |ui| {
-            egui::Grid::new("regs").striped(true).num_columns(3).spacing([12.0, 4.0]).show(ui, |ui| {
-                for (name, addr, val) in &s.regs {
-                    ui.label(RichText::new(name).color(p.fg2));
-                    ui.label(RichText::new(format!("0x{addr:08x}")).monospace().small().color(p.muted));
-                    ui.label(RichText::new(val.map(|v| format!("0x{v:08x}")).unwrap_or("—".into())).monospace());
-                    ui.end_row();
+
+    match st.pane {
+        Pane::Sources => sources_pane(ui, sh, st, fw_dir.as_deref()),
+        Pane::Registers => registers_pane(ui, sh, st),
+        Pane::Disassembly => disasm_pane(ui, sh, st),
+    }
+
+    ui.add_space(8.0);
+    // Нижние карточки (как на скриншоте Pill Studio)
+    card(ui, &p, "Диагностика сбоя", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(swd_connected, egui::Button::new("CFSR/HFSR сейчас")).clicked() {
+                sh.job(Job::SwdReadFaults);
+            }
+            if ui.button("Открыть fault_record.c в Zed").clicked() {
+                sh.act(Act::OpenZed("app/diag/fault_record.c".into(), Some("ugctl_fault_record".into())));
+            }
+            if let Some(s) = &sh.st.swd {
+                if let Some((cfsr, hfsr, mmfar, bfar)) = s.faults {
+                    badge(
+                        ui,
+                        &p,
+                        &format!("CFSR=0x{cfsr:08x} · HFSR=0x{hfsr:08x}"),
+                        if cfsr == 0 && hfsr == 0 { p.ok } else { p.err },
+                    );
+                    if cfsr != 0 {
+                        ui.label(RichText::new(format!("MMFAR=0x{mmfar:08x} · BFAR=0x{bfar:08x}")).monospace().small().color(p.fg2));
+                    }
+                }
+            }
+        });
+        if let Some(s) = &sh.st.swd {
+            if let Some((cfsr, _, _, _)) = s.faults {
+                let decoded = cfsr_ru(cfsr);
+                if decoded.is_empty() {
+                    hint(ui, &p, "CFSR = 0: флагов аппаратных исключений Cortex-M7 нет.");
+                } else {
+                    for line in decoded {
+                        ui.label(RichText::new(format!("• {line}")).color(p.err));
+                    }
+                }
+            }
+        }
+        hint(
+            ui,
+            &p,
+            "Прошивка записывает причину любого сбоя (HardFault, сторож IWDG, UNDEFINED) в .noinit структуру ugctl_fault_record_t — область RAM, которая не очищается при сбросе.",
+        );
+    });
+
+    ui.add_space(6.0);
+    card(ui, &p, "Чтение регистра или адреса памяти", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut st.mem_input)
+                    .desired_width(240.0)
+                    .hint_text("0x580244D0 или RCC_RSR / GPIOG_IDR"),
+            );
+            let resolved = resolve_mem_target(&st.mem_input);
+            if ui.add_enabled(swd_connected && resolved.is_some(), egui::Button::new("Прочитать")).clicked() {
+                if let Some((lbl, addr)) = resolved {
+                    sh.job(Job::SwdReadMem(lbl, addr, 1));
+                }
+            }
+            for (name, addr) in [
+                ("RCC_RSR", reg::RCC_RSR),
+                ("GPIOG_IDR", reg::GPIOG_IDR),
+                ("GPIOF_ODR", reg::GPIOF_ODR),
+                ("SCB_VTOR", 0xE000_ED08),
+                ("SCB_CFSR", 0xE000_ED28),
+            ] {
+                if ui.add_enabled(swd_connected, egui::Button::new(name).small()).clicked() {
+                    st.mem_input = name.into();
+                    sh.job(Job::SwdReadMem(name.into(), addr, 1));
+                }
+            }
+        });
+        if let Some((lbl, addr, words)) = sh.st.swd.as_ref().and_then(|s| s.mem_probe.as_ref()) {
+            ui.add_space(4.0);
+            for (i, &w) in words.iter().enumerate() {
+                ui.label(
+                    RichText::new(format!(
+                        "{lbl} @ 0x{:08x} = 0x{w:08x} ({w})  bin {}",
+                        addr + i as u32 * 4,
+                        bin_groups(w, 32)
+                    ))
+                    .monospace()
+                    .color(p.clk),
+                );
+            }
+        }
+    });
+}
+
+fn sources_pane(ui: &mut egui::Ui, sh: &Shared, st: &mut St, fw_dir: Option<&Path>) {
+    let p = sh.pal;
+    let Some(root) = fw_dir else {
+        card(ui, &p, "Исходники прошивки", |ui| {
+            para(ui, &p, "Папка прошивки не найдена. Укажите путь к STM32H743 в Настройках.");
+        });
+        return;
+    };
+
+    let mut open_req: Option<(String, Option<usize>)> = None;
+
+    ui.horizontal_top(|ui| {
+        // Левая панель: Файлы / Функции + дерево папок
+        ui.vertical(|ui| {
+            ui.set_width(270.0);
+            card(ui, &p, "", |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut st.tree_mode, TreeMode::Files, "Файлы");
+                    ui.selectable_value(&mut st.tree_mode, TreeMode::Functions, "Функции");
+                    if ui.small_button("⟳").on_hover_text("Пересканировать исходники с диска").clicked() {
+                        st.rescan(root);
+                    }
+                });
+                ui.add(
+                    egui::TextEdit::singleline(&mut st.query)
+                        .desired_width(240.0)
+                        .hint_text(if st.tree_mode == TreeMode::Files { "Имя файла или путь" } else { "Имя C-функции" }),
+                );
+                ui.add_space(4.0);
+                let q = st.query.trim().to_ascii_lowercase();
+                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| match st.tree_mode {
+                    TreeMode::Files => {
+                        if !q.is_empty() {
+                            for f in &st.all_files {
+                                if f.to_ascii_lowercase().contains(&q) && ui.selectable_label(false, RichText::new(f).monospace().small()).clicked() {
+                                    open_req = Some((f.clone(), None));
+                                }
+                            }
+                        } else {
+                            draw_folder(ui, &st.tree, &mut open_req, 0);
+                        }
+                    }
+                    TreeMode::Functions => {
+                        for f in st.funcs.iter().take(300) {
+                            if !q.is_empty() && !f.name.to_ascii_lowercase().contains(&q) {
+                                continue;
+                            }
+                            if ui
+                                .selectable_label(false, RichText::new(format!("{}  ({}:{})", f.name, short_name(&f.rel), f.line)).monospace().small())
+                                .clicked()
+                            {
+                                open_req = Some((f.rel.clone(), Some(f.line)));
+                            }
+                        }
+                    }
+                });
+            });
+        });
+
+        // Правая панель: вкладки файлов + просмотр кода + «Открыть в Zed»
+        ui.vertical(|ui| {
+            card(ui, &p, "", |ui| {
+                let mut close_idx: Option<usize> = None;
+                ui.horizontal_wrapped(|ui| {
+                    if ui.small_button("К останову").on_hover_text("Перейти к app_step_10ms()").clicked() {
+                        open_req = Some(("app/app_main.c".into(), editor::find_line(&root.join("app/app_main.c"), "app_step_10ms(")));
+                    }
+                    for (i, tab) in st.tabs.iter().enumerate() {
+                        let active = st.active_tab == Some(i);
+                        egui::Frame::new()
+                            .fill(if active { mix(p.accent, 22.0, p.panel) } else { p.panel2 })
+                            .stroke(egui::Stroke::new(1.0, if active { p.accent } else { p.line }))
+                            .corner_radius(6)
+                            .inner_margin(egui::Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .selectable_label(active, RichText::new(short_name(&tab.rel)).small())
+                                        .clicked()
+                                    {
+                                        st.active_tab = Some(i);
+                                    }
+                                    if ui.small_button("×").clicked() {
+                                        close_idx = Some(i);
+                                    }
+                                });
+                            });
+                    }
+                    if let Some(tab) = st.active_tab.and_then(|i| st.tabs.get(i)) {
+                        if ui.small_button("Открыть в Zed").clicked() {
+                            sh.act(Act::OpenZed(tab.rel.clone(), tab.highlight.map(|n| n.to_string())));
+                        }
+                    }
+                });
+
+                if let Some(ci) = close_idx {
+                    st.tabs.remove(ci);
+                    st.active_tab = if st.tabs.is_empty() { None } else { Some(ci.saturating_sub(1).min(st.tabs.len() - 1)) };
+                }
+
+                if let Some(tab) = st.active_tab.and_then(|i| st.tabs.get_mut(i)) {
+                    ui.label(RichText::new(&tab.rel).monospace().small().color(p.muted));
+                    ui.separator();
+                    if let Some(err) = &tab.err {
+                        ui.label(RichText::new(err).color(p.err));
+                    } else {
+                        let scroll = std::mem::take(&mut tab.scroll);
+                        let rel_copy = tab.rel.clone();
+                        egui::ScrollArea::both().max_height(355.0).show(ui, |ui| {
+                            for (idx, line) in tab.lines.iter().enumerate() {
+                                let ln = idx + 1;
+                                let hl = tab.highlight == Some(ln);
+                                let resp = ui
+                                    .horizontal(|ui| {
+                                        if hl {
+                                            let r = ui.available_rect_before_wrap();
+                                            ui.painter().rect_filled(
+                                                egui::Rect::from_min_size(r.min, egui::vec2(r.width().max(500.0), 17.0)),
+                                                2.0,
+                                                mix(p.accent, 20.0, p.panel),
+                                            );
+                                        }
+                                        ui.label(RichText::new(format!("{ln:4}")).monospace().small().color(if hl { p.accent } else { p.muted }));
+                                        let lresp = ui.add(
+                                            egui::Label::new(RichText::new(line).monospace().small().color(if hl { p.fg } else { p.fg2 }))
+                                                .sense(egui::Sense::click()),
+                                        );
+                                        if lresp.clicked() {
+                                            tab.highlight = Some(ln);
+                                        }
+                                        if lresp.double_clicked() {
+                                            sh.act(Act::OpenZed(rel_copy.clone(), Some(ln.to_string())));
+                                        }
+                                    })
+                                    .response;
+                                if scroll && hl {
+                                    resp.scroll_to_me(Some(egui::Align::Center));
+                                }
+                            }
+                        });
+                    }
+                } else {
+                    hint(ui, &p, "Выберите файл или функцию в дереве слева.");
                 }
             });
         });
-        card(&mut c[1], &p, "Разбор", |ui| {
+    });
+
+    if let Some((rel, line)) = open_req {
+        st.open_tab(root, &rel, line);
+    }
+}
+
+fn draw_folder(ui: &mut egui::Ui, node: &FolderNode, open: &mut Option<(String, Option<usize>)>, depth: usize) {
+    for (name, sub) in &node.folders {
+        let open_default = depth == 0 && name == "app";
+        egui::CollapsingHeader::new(name).default_open(open_default).show(ui, |ui| {
+            draw_folder(ui, sub, open, depth + 1);
+        });
+    }
+    for rel in &node.files {
+        if ui.selectable_label(false, RichText::new(short_name(rel)).monospace().small()).clicked() {
+            *open = Some((rel.clone(), None));
+        }
+    }
+}
+
+fn registers_pane(ui: &mut egui::Ui, sh: &Shared, st: &St) {
+    let p = sh.pal;
+    let Some(s) = &sh.st.swd else {
+        card(ui, &p, "Регистры и стек", |ui| {
+            para(ui, &p, "Подключите ST-Link или запустите «Симулятор» выше, чтобы увидеть регистры Cortex-M7 и периферии STM32H743.");
+        });
+        return;
+    };
+
+    ui.columns(2, |cols| {
+        card(&mut cols[0], &p, "Регистры ядра Cortex-M7", |ui| {
+            if s.core_regs.is_empty() {
+                hint(ui, &p, "Нажмите «Пауза F6», чтобы прочитать регистры ядра (PC, LR, SP, R0..R12).");
+            } else {
+                egui::Grid::new("core_regs").striped(true).num_columns(3).spacing([14.0, 4.0]).show(ui, |ui| {
+                    for (name, val) in &s.core_regs {
+                        let changed = st.prev_regs.iter().find(|r| &r.0 == name).is_some_and(|r| r.1 != *val);
+                        ui.label(RichText::new(name).monospace().strong().color(if changed { p.warn } else { p.accent }));
+                        ui.label(RichText::new(format!("0x{val:08x}")).monospace().color(if changed { p.warn } else { p.fg }));
+                        ui.label(RichText::new(format!("{val}")).monospace().small().color(p.muted));
+                        ui.end_row();
+                    }
+                });
+            }
+        });
+
+        card(&mut cols[1], &p, "Периферия STM32H743 и разбор", |ui| {
+            egui::Grid::new("per_regs").striped(true).num_columns(3).spacing([10.0, 4.0]).show(ui, |ui| {
+                for (name, addr, val) in &s.regs {
+                    ui.label(RichText::new(name).small().color(p.fg2));
+                    ui.label(RichText::new(format!("0x{addr:08x}")).monospace().small().color(p.muted));
+                    ui.label(RichText::new(val.map(|v| format!("0x{v:08x}")).unwrap_or("—".into())).monospace().small());
+                    ui.end_row();
+                }
+            });
+            ui.add_space(6.0);
             let get = |a: u32| s.regs.iter().find(|r| r.1 == a).and_then(|r| r.2);
             if let Some(rsr) = get(reg::RCC_RSR) {
-                ui.label(RichText::new("Причина последнего сброса (RCC_RSR):").strong());
-                let r = catalog::rsr_reasons(rsr);
-                if r.is_empty() {
+                ui.label(RichText::new("Причина сброса (RCC_RSR):").strong());
+                let reasons = catalog::rsr_reasons(rsr);
+                if reasons.is_empty() {
                     ui.label("флагов нет");
+                } else {
+                    for x in reasons {
+                        ui.label(format!("• {x}"));
+                    }
                 }
-                for x in r {
-                    ui.label(format!("• {x}"));
-                }
-                hint(ui, &p, "Прошивка сама очищает флаги при старте (RMVF) и пишет причину в лог.");
             }
             if let Some(g) = get(reg::GPIOG_IDR) {
-                ui.add_space(4.0);
                 ui.label(format!("PG14 = {} → {}", (g >> 14) & 1, if (g >> 14) & 1 == 0 { "БУ" } else { "БЗ" }));
             }
             if let Some(f) = get(reg::GPIOF_ODR) {
-                ui.label(RichText::new(format!("шина PF: {}", bin_groups(f & 0xFFFF, 16))).monospace());
+                ui.label(RichText::new(format!("шина PF: {}", bin_groups(f & 0xFFFF, 16))).monospace().small());
             }
-            let ld1 = get(reg::GPIOB_ODR).map(|v| v & 1);
-            let ld3 = get(reg::GPIOE_ODR).map(|v| (v >> 1) & 1);
-            ui.label(format!(
-                "LD1 {} · LD3 {}",
-                ld1.map(|v| v.to_string()).unwrap_or("—".into()),
-                ld3.map(|v| v.to_string()).unwrap_or("—".into())
-            ));
         });
     });
-    ui.add_space(6.0);
-    egui::CollapsingHeader::new("Вывод OpenOCD").show(ui, |ui| {
-        for l in &s.log {
-            ui.label(RichText::new(l).monospace().small().color(p.muted));
+}
+
+fn disasm_pane(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
+    let p = sh.pal;
+    let Some(s) = &sh.st.swd else {
+        card(ui, &p, "Дизассемблер и консоль OpenOCD", |ui| {
+            para(ui, &p, "Подключите ST-Link или «Симулятор» выше.");
+        });
+        return;
+    };
+
+    card(ui, &p, "Дизассемблер вокруг PC", |ui| {
+        if s.disasm.is_empty() {
+            hint(ui, &p, "Нажмите «Пауза F6», чтобы получить дизассемблер вокруг текущего PC.");
+        } else {
+            for line in &s.disasm {
+                let hl = line.contains("<-- PC");
+                ui.label(RichText::new(line).monospace().small().color(if hl { p.warn } else { p.fg2 }));
+            }
         }
     });
+
+    ui.add_space(6.0);
+    card(ui, &p, "Консоль OpenOCD (TCL)", |ui| {
+        ui.horizontal(|ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut st.console_input)
+                    .desired_width(380.0)
+                    .hint_text("например: targets, reg pc, mdw 0x580244d0"),
+            );
+            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if (ui.button("Выполнить").clicked() || enter) && !st.console_input.trim().is_empty() {
+                let cmd = std::mem::take(&mut st.console_input);
+                sh.job(Job::SwdEval(cmd));
+            }
+        });
+        egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+            for l in &s.console {
+                ui.label(RichText::new(l).monospace().small().color(p.fg2));
+            }
+            if !s.log.is_empty() {
+                ui.separator();
+                for l in &s.log {
+                    ui.label(RichText::new(l).monospace().small().color(p.muted));
+                }
+            }
+        });
+    });
+}
+
+fn short_name(rel: &str) -> &str {
+    rel.rsplit('/').next().unwrap_or(rel)
+}
+
+fn parse_addr(s: &str) -> Option<u32> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        t.parse::<u32>().ok()
+    }
+}
+
+fn resolve_mem_target(s: &str) -> Option<(String, u32)> {
+    let t = s.trim();
+    if let Some(a) = parse_addr(t) {
+        return Some((format!("0x{a:08x}"), a));
+    }
+    let up = t.to_ascii_uppercase();
+    let table: &[(&str, u32)] = &[
+        ("DBGMCU_IDCODE", reg::DBGMCU_IDCODE),
+        ("RCC_RSR", reg::RCC_RSR),
+        ("GPIOB_ODR", reg::GPIOB_ODR),
+        ("GPIOE_ODR", reg::GPIOE_ODR),
+        ("GPIOF_IDR", reg::GPIOF_IDR),
+        ("GPIOF_ODR", reg::GPIOF_ODR),
+        ("GPIOG_IDR", reg::GPIOG_IDR),
+        ("GPIOG_ODR", reg::GPIOG_ODR),
+        ("SCB_ICSR", 0xE000_ED04),
+        ("SCB_VTOR", 0xE000_ED08),
+        ("SCB_CFSR", 0xE000_ED28),
+        ("SCB_HFSR", 0xE000_ED2C),
+        ("SCB_MMFAR", 0xE000_ED34),
+        ("SCB_BFAR", 0xE000_ED38),
+    ];
+    table.iter().find(|(n, _)| *n == up).map(|(n, a)| ((*n).to_string(), *a))
 }

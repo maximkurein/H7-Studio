@@ -3,6 +3,7 @@
 
 use crate::core::catalog::Role;
 use crate::core::config::Config;
+use crate::core::editor;
 use crate::core::serial::{self, PortInfo};
 use crate::core::vboard;
 use crate::theme::{self, Pal};
@@ -11,14 +12,21 @@ use crate::widgets::chip;
 use crate::worker::{Job, State, Tone, Worker};
 use eframe::egui::{self, RichText};
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
     Overview,
+    Board,
+    Mcu,
+    Memory,
+    Rtos,
     Role,
     Devices,
     Exchange,
+    Proto,
+    Code,
     Buses,
     Log,
     Checks,
@@ -29,14 +37,20 @@ pub enum View {
 /// (экран, значок, название, подсказка)
 pub const NAV: &[(View, &str, &str, &str)] = &[
     (View::Overview, "◉", "Обзор", "связи и главное о плате"),
+    (View::Board, "▦", "Плата NUCLEO", "NUCLEO-H743ZI2, разъёмы и цепи БУ/БЗ"),
+    (View::Mcu, "⊞", "Контроллер", "STM32H743ZIT6: структура, шины, такты, выводы"),
+    (View::Memory, "▤", "Память и векторы", "Flash/RAM/D2 ETH DMA/MPU и таблица NVIC"),
+    (View::Rtos, "⟳", "FreeRTOS", "задачи, стеки, куча, сторож, поток данных"),
     (View::Role, "⇅", "Роль и перемычка", "PG14, DD25, адреса БУ / БЗ / UNDEFINED"),
-    (View::Devices, "▦", "Устройства", "READ / WRITE по каждому устройству роли"),
-    (View::Exchange, "⇄", "Обмен", "кадры nanopb-TCP в hex, свой кадр"),
+    (View::Devices, "☷", "Устройства", "READ / WRITE по каждому устройству роли"),
+    (View::Exchange, "⇄", "Обмен", "кадры nanopb-TCP, подробный разбор и переход в Zed"),
+    (View::Proto, "§", "Протокол (proto)", "справочник device_control.proto, wire-теги и лимиты nanopb"),
+    (View::Code, "⌘", "Код (Zed)", "исходники app/, запуск Zed и горячая пересборка"),
     (View::Buses, "≣", "Шины и выводы", "что прошивка выставила на шины и стробы"),
     (View::Log, "☰", "Лог USART3", "текстовый лог прошивки"),
     (View::Checks, "✓", "Проверки", "шаги START.md автоматически"),
-    (View::Swd, "⚙", "SWD", "OpenOCD: ядро, регистры, причина сброса"),
-    (View::Settings, "⚒", "Настройки", "адреса, порты, OpenOCD"),
+    (View::Swd, "⚙", "SWD-отладка", "OpenOCD / симулятор: ядро, исходники, регистры, CFSR/HFSR"),
+    (View::Settings, "⚒", "Настройки", "адреса, порты, OpenOCD, Zed, прошивка"),
 ];
 
 pub enum Act {
@@ -45,6 +59,14 @@ pub enum Act {
     SaveCfg(Box<Config>),
     RefreshPorts,
     Theme(bool),
+    /// Открыть файл прошивки внутри экрана «Код (Zed)» (относительный путь + якорь/номер строки).
+    OpenCode(String, Option<String>),
+    /// Открыть файл прошивки сразу в редакторе Zed на нужной строке.
+    OpenZed(String, Option<String>),
+    /// Открыть папку прошивки в Zed.
+    OpenDirZed(PathBuf),
+    /// Открыть справочник `.proto` (опционально выбрав конкретное сообщение).
+    OpenProto(Option<String>),
 }
 
 pub struct Shared {
@@ -76,11 +98,18 @@ impl Shared {
 
 #[derive(Default)]
 pub struct ViewState {
+    pub board: views::board::St,
+    pub mcu: views::mcu::St,
+    pub memory: views::memory::St,
+    pub rtos: views::rtos::St,
+    pub code: views::code::St,
     pub devices: views::devices::St,
     pub exchange: views::exchange::St,
+    pub proto: views::proto::St,
     pub log: views::log::St,
     pub settings: views::settings::St,
     pub role: views::role::St,
+    pub swd: views::swd::St,
 }
 
 struct ToastMsg {
@@ -168,6 +197,35 @@ impl App {
                 self.sh.cfg.save();
                 self.sh.pal = Pal::get(dark);
                 theme::apply(ctx, &self.sh.pal);
+            }
+            Act::OpenCode(rel, anchor) => {
+                let fw = editor::resolve_fw_dir(&self.sh.cfg);
+                self.vs.code.open_rel(fw.as_deref(), &rel, anchor.as_deref());
+                self.sh.view = View::Code;
+            }
+            Act::OpenZed(rel, anchor) => {
+                if let Some(root) = editor::resolve_fw_dir(&self.sh.cfg) {
+                    let full = root.join(&rel);
+                    let line = anchor.as_deref().and_then(|a| {
+                        a.parse::<usize>().ok().or_else(|| editor::find_line(&full, a))
+                    });
+                    match editor::open_in_zed(&full, line, &self.sh.cfg.zed_exe) {
+                        Ok(msg) => self.toast(Tone::Ok, msg),
+                        Err(err) => self.toast(Tone::Err, err),
+                    }
+                } else {
+                    self.toast(Tone::Warn, "Папка прошивки не найдена — укажите её в Настройках".into());
+                }
+            }
+            Act::OpenDirZed(dir) => match editor::open_dir_in_zed(&dir, &self.sh.cfg.zed_exe) {
+                Ok(msg) => self.toast(Tone::Ok, msg),
+                Err(err) => self.toast(Tone::Err, err),
+            },
+            Act::OpenProto(msg) => {
+                if let Some(name) = msg {
+                    self.vs.proto.select_message(&name);
+                }
+                self.sh.view = View::Proto;
             }
         }
     }
@@ -313,13 +371,19 @@ impl eframe::App for App {
                 let vs = &mut self.vs;
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match sh.view {
                     View::Overview => views::overview::show(ui, sh),
+                    View::Board => views::board::show(ui, sh, &mut vs.board),
+                    View::Mcu => views::mcu::show(ui, sh, &mut vs.mcu),
+                    View::Memory => views::memory::show(ui, sh, &mut vs.memory),
+                    View::Rtos => views::rtos::show(ui, sh, &mut vs.rtos),
                     View::Role => views::role::show(ui, sh, &mut vs.role),
                     View::Devices => views::devices::show(ui, sh, &mut vs.devices),
                     View::Exchange => views::exchange::show(ui, sh, &mut vs.exchange),
+                    View::Proto => views::proto::show(ui, sh, &mut vs.proto),
+                    View::Code => views::code::show(ui, sh, &mut vs.code),
                     View::Buses => views::buses::show(ui, sh),
                     View::Log => views::log::show(ui, sh, &mut vs.log),
                     View::Checks => views::checks::show(ui, sh),
-                    View::Swd => views::swd::show(ui, sh),
+                    View::Swd => views::swd::show(ui, sh, &mut vs.swd),
                     View::Settings => views::settings::show(ui, sh, &mut vs.settings),
                 });
             });
@@ -328,7 +392,11 @@ impl eframe::App for App {
         for a in acts {
             self.run(ctx, a);
         }
-        if self.sh.st.vboard.is_some() || self.sh.st.link.is_some() || self.sh.st.log_port.is_some() {
+        if self.sh.st.vboard.is_some()
+            || self.sh.st.link.is_some()
+            || self.sh.st.log_port.is_some()
+            || self.sh.st.swd.is_some()
+        {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
         if let Some(s) = &mut self.shots {

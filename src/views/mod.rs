@@ -1,9 +1,15 @@
+pub mod board;
 pub mod buses;
 pub mod checks;
+pub mod code;
 pub mod devices;
 pub mod exchange;
 pub mod log;
+pub mod mcu;
+pub mod memory;
 pub mod overview;
+pub mod proto;
 pub mod role;
+pub mod rtos;
 pub mod settings;
 pub mod swd;
