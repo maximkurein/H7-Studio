@@ -16,6 +16,31 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared) {
         card(&mut c[0], &p, "Настоящая плата", |ui| {
             para(ui, &p, "Windows / Mac: Ethernet вручную 192.168.1.10 / 255.255.255.0. Адрес задаёт перемычка PG14.");
             ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if primary(ui, &p, "⌕ Найти плату")
+                    .on_hover_text("Опросить адреса БУ, БЗ и UNDEFINED сразу и подключиться к той, что ответила")
+                    .clicked()
+                {
+                    sh.discover();
+                }
+                let mut rc = sh.cfg.auto_reconnect;
+                if ui
+                    .checkbox(&mut rc, "переподключаться сама")
+                    .on_hover_text("После сброса, перепрошивки или выдернутого кабеля студия ждёт плату и подключается снова")
+                    .changed()
+                {
+                    let mut c = sh.cfg.clone();
+                    c.auto_reconnect = rc;
+                    sh.act(Act::SaveCfg(Box::new(c)));
+                }
+            });
+            if let Some(h) = &sh.st.net_hint {
+                ui.add(egui::Label::new(RichText::new(h).small().color(p.warn)).wrap());
+            }
+            if sh.st.link.is_some() && !sh.st.link_virtual && ui.button("Отключиться").clicked() {
+                sh.job(Job::Disconnect);
+            }
+            ui.add_space(4.0);
             for r in Role::ALL {
                 ui.horizontal(|ui| {
                     if ui.button(format!("Подключить {}", r.name())).clicked() {

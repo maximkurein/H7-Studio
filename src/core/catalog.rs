@@ -122,6 +122,47 @@ pub fn kind_of(id: &str) -> Kind {
     Kind::Hex
 }
 
+/// Шаг и предел аттенюатора: (шаг дБ, максимум дБ, что за ступень).
+/// Источник — обработчики `bu_devices.c` / `bz_devices.c` и драйверы RUDAT / ZX76.
+pub fn att_spec(id: &str) -> (f32, f32, &'static str) {
+    if id.contains("output") {
+        (0.25, 120.0, "RUDAT-4000-120 по RS-232, шаг 0,25 дБ")
+    } else if id.contains("_sd") {
+        (0.0625, 63.9375, "DD14+DD15, 10 бит, шаг 0,0625 дБ")
+    } else if id.contains("pom") {
+        (0.5, 31.5, "ZX76 по 3-проводному SPI, шаг 0,5 дБ")
+    } else if id.contains("correcting") {
+        (0.5, 31.5, "WU3, 6 бит + LE, шаг 0,5 дБ")
+    } else if id.contains("input") || id.contains("msv") {
+        (1.0, 63.0, "50P-1207, 6 бит, шаг 1 дБ")
+    } else {
+        (0.25, 63.0, "шаг не известен студии")
+    }
+}
+
+/// Значение к ближайшей ступени аттенюатора в пределах 0..max.
+pub fn att_snap(id: &str, db: f32) -> f32 {
+    let (step, max, _) = att_spec(id);
+    ((db / step).round() * step).clamp(0.0, max)
+}
+
+/// Полезная нагрузка WRITE для числового значения: дБ для аттенюаторов, 0/1 для ключей.
+pub fn payload_for(id: &str, value: f64) -> Option<super::pb::Payload> {
+    use super::pb::{Payload, SetAttenuatorPayload, SetLedStatePayload};
+    match kind_of(id) {
+        Kind::Db => Some(Payload::SetAttenuator(SetAttenuatorPayload { attenuation_value_db: value as f32 })),
+        Kind::OnOff => {
+            let on = value >= 0.5;
+            Some(if id.contains("led") {
+                Payload::SetLedState(SetLedStatePayload { state: on })
+            } else {
+                Payload::Generic(vec![on as u8])
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Группа для списка устройств.
 pub fn group_of(id: &str) -> &'static str {
     let g: &[(&str, &str)] = &[
@@ -206,6 +247,15 @@ mod tests {
         assert_eq!(kind_of("bu_rfswitch_s3"), Kind::OnOff);
         assert_eq!(kind_of("bz_lzp"), Kind::Hex);
         assert_eq!(kind_of("bu_controller_memory_init"), Kind::Hex);
+    }
+
+    #[test]
+    fn att_steps() {
+        assert_eq!(att_snap("bu_attenuator_output", 10.1), 10.0);
+        assert_eq!(att_snap("bu_attenuator_pom", 40.0), 31.5);
+        assert_eq!(att_snap("bu_attenuator_input", 7.4), 7.0);
+        assert_eq!(att_snap("bu_attenuator_sd", 1.03), 1.0);
+        assert!(payload_for("bu_temperature_sensor_1", 1.0).is_none());
     }
 
     #[test]

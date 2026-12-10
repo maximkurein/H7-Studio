@@ -24,6 +24,7 @@ pub enum View {
     Rtos,
     Role,
     Devices,
+    Tune,
     Exchange,
     Proto,
     Code,
@@ -43,6 +44,7 @@ pub const NAV: &[(View, &str, &str, &str)] = &[
     (View::Rtos, "⟳", "FreeRTOS", "задачи, стеки, куча, сторож, поток данных"),
     (View::Role, "⇅", "Роль и перемычка", "PG14, DD25, адреса БУ / БЗ / UNDEFINED"),
     (View::Devices, "☷", "Устройства", "READ / WRITE по каждому устройству роли"),
+    (View::Tune, "◐", "Регулировка", "наблюдение с графиками, аттенюаторы и ключи, журнал с откатом"),
     (View::Exchange, "⇄", "Обмен", "кадры nanopb-TCP, подробный разбор и переход в Zed"),
     (View::Proto, "§", "Протокол (proto)", "справочник device_control.proto, wire-теги и лимиты nanopb"),
     (View::Code, "⌘", "Код (Zed)", "исходники app/, запуск Zed и горячая пересборка"),
@@ -67,6 +69,14 @@ pub enum Act {
     OpenDirZed(PathBuf),
     /// Открыть справочник `.proto` (опционально выбрав конкретное сообщение).
     OpenProto(Option<String>),
+    /// Снять / поставить предохранитель записи для текущей платы.
+    Arm(bool),
+    /// Новый список наблюдения (сохраняется без тоста).
+    Watch(Vec<String>),
+    /// Период наблюдения, мс.
+    WatchMs(u64),
+    /// Открыть папку в Finder / Проводнике.
+    Reveal(PathBuf),
 }
 
 pub struct Shared {
@@ -75,6 +85,8 @@ pub struct Shared {
     pub ports: Vec<PortInfo>,
     pub pal: Pal,
     pub view: View,
+    /// Адрес платы, для которой снят предохранитель записи.
+    pub armed_link: Option<String>,
     acts: RefCell<Vec<Act>>,
 }
 
@@ -94,6 +106,17 @@ impl Shared {
     pub fn connect_real(&self, r: Role) {
         self.job(Job::Connect(r, self.cfg.addr(r).to_string()));
     }
+    /// Опросить адреса всех ролей и подключиться к ответившей.
+    pub fn discover(&self) {
+        self.job(Job::Discover(Role::ALL.iter().map(|r| (*r, self.cfg.addr(*r).to_string())).collect()));
+    }
+    /// WRITE разрешён: виртуальная плата, предохранитель выключен или снят для этой платы.
+    pub fn write_allowed(&self) -> bool {
+        self.st.link.is_some()
+            && (self.st.link_virtual
+                || !self.cfg.write_guard
+                || self.armed_link.is_some() && self.armed_link == self.st.link)
+    }
 }
 
 #[derive(Default)]
@@ -104,6 +127,7 @@ pub struct ViewState {
     pub rtos: views::rtos::St,
     pub code: views::code::St,
     pub devices: views::devices::St,
+    pub tune: views::tune::St,
     pub exchange: views::exchange::St,
     pub proto: views::proto::St,
     pub log: views::log::St,
@@ -133,7 +157,13 @@ impl App {
         let pal = Pal::get(cfg.dark);
         theme::apply(&cc.egui_ctx, &pal);
         let worker = Worker::spawn(cc.egui_ctx.clone(), cfg.timeout_ms, cfg.poll_ms);
+        worker.send(Job::AutoReconnect(cfg.auto_reconnect));
+        worker.send(Job::WatchMs(cfg.watch_ms));
+        worker.send(Job::WatchSet(cfg.watch.clone()));
         let shots = crate::shots::Shots::from_env();
+        if cfg.record_session && shots.is_none() {
+            worker.send(Job::Record(true));
+        }
         if shots.is_some() && vboard::AVAILABLE {
             worker.send(Job::ConnectVirtual(cfg.vboard_port, cfg.vboard_pg14));
             worker.send(Job::Command {
@@ -142,6 +172,20 @@ impl App {
                 payload: Some(crate::core::pb::Payload::Generic(vec![1])),
             });
             worker.send(Job::Checks);
+            worker.send(Job::WatchMs(200));
+            worker.send(Job::WatchSet(
+                ["bu_temperature_sensor_1", "bu_attenuator_sd", "bu_attenuator_output"].map(String::from).to_vec(),
+            ));
+            for (dev, db) in [("bu_attenuator_sd", 12.5), ("bu_attenuator_output", 20.0), ("bu_attenuator_sd", 14.0)] {
+                if let Some(payload) = crate::core::catalog::payload_for(dev, db) {
+                    worker.send(Job::Adjust {
+                        device: dev.into(),
+                        payload,
+                        requested: format!("{db} дБ"),
+                        value: Some(db),
+                    });
+                }
+            }
         }
         App {
             sh: Shared {
@@ -150,6 +194,7 @@ impl App {
                 cfg,
                 pal,
                 view: View::Overview,
+                armed_link: None,
                 acts: RefCell::new(vec![]),
             },
             vs: ViewState::default(),
@@ -187,6 +232,15 @@ impl App {
                 if c.timeout_ms != self.sh.cfg.timeout_ms {
                     self.worker.send(Job::Timeout(c.timeout_ms));
                 }
+                if c.auto_reconnect != self.sh.cfg.auto_reconnect {
+                    self.worker.send(Job::AutoReconnect(c.auto_reconnect));
+                }
+                if c.record_session != self.sh.cfg.record_session {
+                    self.worker.send(Job::Record(c.record_session));
+                }
+                if c.watch_ms != self.sh.cfg.watch_ms {
+                    self.worker.send(Job::WatchMs(c.watch_ms));
+                }
                 self.sh.cfg = *c;
                 self.sh.cfg.save();
                 self.toast(Tone::Ok, "Настройки сохранены".into());
@@ -206,9 +260,8 @@ impl App {
             Act::OpenZed(rel, anchor) => {
                 if let Some(root) = editor::resolve_fw_dir(&self.sh.cfg) {
                     let full = root.join(&rel);
-                    let line = anchor.as_deref().and_then(|a| {
-                        a.parse::<usize>().ok().or_else(|| editor::find_line(&full, a))
-                    });
+                    let line =
+                        anchor.as_deref().and_then(|a| a.parse::<usize>().ok().or_else(|| editor::find_line(&full, a)));
                     match editor::open_in_zed(&full, line, &self.sh.cfg.zed_exe) {
                         Ok(msg) => self.toast(Tone::Ok, msg),
                         Err(err) => self.toast(Tone::Err, err),
@@ -221,6 +274,27 @@ impl App {
                 Ok(msg) => self.toast(Tone::Ok, msg),
                 Err(err) => self.toast(Tone::Err, err),
             },
+            Act::Arm(on) => {
+                self.sh.armed_link = if on { self.sh.st.link.clone() } else { None };
+                if on {
+                    self.toast(Tone::Warn, "Запись на плату разрешена — изменения сразу уходят в железо".into());
+                }
+            }
+            Act::Watch(ids) => {
+                self.sh.cfg.watch = ids.clone();
+                self.sh.cfg.save();
+                self.worker.send(Job::WatchSet(ids));
+            }
+            Act::WatchMs(ms) => {
+                self.sh.cfg.watch_ms = ms;
+                self.sh.cfg.save();
+                self.worker.send(Job::WatchMs(ms));
+            }
+            Act::Reveal(dir) => {
+                if let Err(e) = crate::core::session::reveal(&dir) {
+                    self.toast(Tone::Err, e);
+                }
+            }
             Act::OpenProto(msg) => {
                 if let Some(name) = msg {
                     self.vs.proto.select_message(&name);
@@ -247,8 +321,39 @@ impl App {
                             a.to_string()
                         }
                     });
-                    if chip(ui, &p, "Плата", link.as_deref().unwrap_or("нет"), link.is_some()).clicked() {
+                    if let Some(rc) = sh.st.reconnect.as_ref().filter(|_| link.is_none()) {
+                        ui.spinner();
+                        if chip(ui, &p, "Плата", &format!("переподключение к {} · попытка {}", rc.addr, rc.attempts + 1), false)
+                            .on_hover_text(format!("Последняя ошибка: {}\nНажмите, чтобы открыть Обзор", rc.last_err))
+                            .clicked()
+                        {
+                            sh.act(Act::Go(View::Overview));
+                        }
+                    } else if chip(ui, &p, "Плата", link.as_deref().unwrap_or("нет"), link.is_some()).clicked() {
                         sh.act(Act::Go(View::Overview));
+                    }
+                    if link.is_some() {
+                        let q = &sh.st.link_q;
+                        let c = if q.last_ms > 200.0 || q.err > 0 { p.warn } else { p.ok };
+                        let mut text = format!("{:.1} мс", q.last_ms);
+                        if q.reconnects > 0 {
+                            text.push_str(&format!(" · ⟲{}", q.reconnects));
+                        }
+                        ui.label(RichText::new(text).monospace().size(12.0).color(c)).on_hover_text(format!(
+                            "Время ответа: последнее {:.1} мс, среднее {:.1} мс, максимум {:.1} мс\nОбменов {}, ошибок {}, автопереподключений {}",
+                            q.last_ms, q.avg_ms, q.max_ms, q.ok, q.err, q.reconnects
+                        ));
+                        if !sh.st.link_virtual && sh.cfg.write_guard {
+                            let armed = sh.write_allowed();
+                            let (t, c) = if armed { ("🔓 запись разрешена", p.warn) } else { ("🔒 запись закрыта", p.muted) };
+                            if ui
+                                .add(egui::Button::new(RichText::new(t).size(12.0).color(c)).corner_radius(12))
+                                .on_hover_text("Предохранитель WRITE на настоящей плате. Нажмите, чтобы переключить.")
+                                .clicked()
+                            {
+                                sh.act(Act::Arm(!armed));
+                            }
+                        }
                     }
                     if let Some(r) = sh.st.board_role() {
                         let c = match r {
@@ -377,6 +482,7 @@ impl eframe::App for App {
                     View::Rtos => views::rtos::show(ui, sh, &mut vs.rtos),
                     View::Role => views::role::show(ui, sh, &mut vs.role),
                     View::Devices => views::devices::show(ui, sh, &mut vs.devices),
+                    View::Tune => views::tune::show(ui, sh, &mut vs.tune),
                     View::Exchange => views::exchange::show(ui, sh, &mut vs.exchange),
                     View::Proto => views::proto::show(ui, sh, &mut vs.proto),
                     View::Code => views::code::show(ui, sh, &mut vs.code),

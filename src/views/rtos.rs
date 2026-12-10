@@ -130,14 +130,102 @@ fn draw_flow(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     let (cv, _) = Canvas::new(ui, [0.0, 0.0, 1000.0, 260.0], 290.0);
 
     let nodes: &[(&str, &str, &str, f32, f32, f32, f32, &str, &str, &str)] = &[
-        ("eth", "ETH / LwIP", "TCP :50051 / :50052", 20.0, 30.0, 155.0, 62.0, "clk", "app/net/tcp_server.c", "ugctl_tcp_server_task"),
-        ("net", "Задача UgctlNet", "tcp_server + pb_wire", 220.0, 30.0, 180.0, 62.0, "accent", "app/net/tcp_server.c", "ugctl_tcp_process_frame("),
-        ("disp", "Диспетчер", "dispatch.c (роль PG14)", 445.0, 30.0, 175.0, 62.0, "accent", "app/dispatch/dispatch.c", "ugctl_dispatch_command("),
-        ("dev", "Устройства БУ / БЗ", "bu_devices / bz_devices", 665.0, 30.0, 185.0, 62.0, "dig", "app/role_bu/bu_devices.c", "bu_devices_handle("),
-        ("hw", "Драйверы шин", "SPI · 1-Wire · 1564 · UART", 865.0, 30.0, 120.0, 62.0, "sig", "app/drivers/stm32h7_hal_port.c", "hw_hal_"),
-        ("step", "Задача UgctlStep", "10 мс: процесс, PG14, LED", 220.0, 155.0, 210.0, 62.0, "ok", "app/app_main.c", "app_step_10ms("),
-        ("wdt", "Сторож IWDG1", "watchdog.c (биты задач)", 480.0, 155.0, 185.0, 62.0, "warn", "app/diag/watchdog.c", "ugctl_wdt_service("),
-        ("isr", "ISR PD12 (СТОП)", "EXTI15_10 → process_stop", 720.0, 155.0, 200.0, 62.0, "err", "app/common/process.c", "ugctl_process_stop("),
+        (
+            "eth",
+            "ETH / LwIP",
+            "TCP :50051 / :50052",
+            20.0,
+            30.0,
+            155.0,
+            62.0,
+            "clk",
+            "app/net/tcp_server.c",
+            "ugctl_tcp_server_task",
+        ),
+        (
+            "net",
+            "Задача UgctlNet",
+            "tcp_server + pb_wire",
+            220.0,
+            30.0,
+            180.0,
+            62.0,
+            "accent",
+            "app/net/tcp_server.c",
+            "ugctl_tcp_process_frame(",
+        ),
+        (
+            "disp",
+            "Диспетчер",
+            "dispatch.c (роль PG14)",
+            445.0,
+            30.0,
+            175.0,
+            62.0,
+            "accent",
+            "app/dispatch/dispatch.c",
+            "ugctl_dispatch_command(",
+        ),
+        (
+            "dev",
+            "Устройства БУ / БЗ",
+            "bu_devices / bz_devices",
+            665.0,
+            30.0,
+            185.0,
+            62.0,
+            "dig",
+            "app/role_bu/bu_devices.c",
+            "bu_devices_handle(",
+        ),
+        (
+            "hw",
+            "Драйверы шин",
+            "SPI · 1-Wire · 1564 · UART",
+            865.0,
+            30.0,
+            120.0,
+            62.0,
+            "sig",
+            "app/drivers/stm32h7_hal_port.c",
+            "hw_hal_",
+        ),
+        (
+            "step",
+            "Задача UgctlStep",
+            "10 мс: процесс, PG14, LED",
+            220.0,
+            155.0,
+            210.0,
+            62.0,
+            "ok",
+            "app/app_main.c",
+            "app_step_10ms(",
+        ),
+        (
+            "wdt",
+            "Сторож IWDG1",
+            "watchdog.c (биты задач)",
+            480.0,
+            155.0,
+            185.0,
+            62.0,
+            "warn",
+            "app/diag/watchdog.c",
+            "ugctl_wdt_service(",
+        ),
+        (
+            "isr",
+            "ISR PD12 (СТОП)",
+            "EXTI15_10 → process_stop",
+            720.0,
+            155.0,
+            200.0,
+            62.0,
+            "err",
+            "app/common/process.c",
+            "ugctl_process_stop(",
+        ),
     ];
 
     // Стрелки
@@ -156,7 +244,11 @@ fn draw_flow(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         cv.rect(x, y, w, h, 7.0, fill, Stroke::new(if sel { 2.4 } else { 1.3 }, c));
         cv.text(x + w / 2.0, y + 22.0, Align2::CENTER_CENTER, title, 12.0, p.fg);
         cv.text(x + w / 2.0, y + 43.0, Align2::CENTER_CENTER, sub, 9.8, c);
-        if cv.hit(ui, id, x, y, w, h).on_hover_text(format!("{file} ({anchor}) — нажмите, чтобы открыть в Zed")).clicked() {
+        if cv
+            .hit(ui, id, x, y, w, h)
+            .on_hover_text(format!("{file} ({anchor}) — нажмите, чтобы открыть в Zed"))
+            .clicked()
+        {
             st.selected_node = Some(id);
             sh.act(Act::OpenZed(file.into(), Some(anchor.into())));
         }

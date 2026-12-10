@@ -11,5 +11,6 @@ pub mod openocd;
 pub mod pb;
 pub mod proto_doc;
 pub mod serial;
+pub mod session;
 pub mod trace;
 pub mod vboard;

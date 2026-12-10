@@ -4,9 +4,7 @@
 
 use crate::app::{Act, Shared};
 use crate::core::editor;
-use crate::core::proto_doc::{
-    self, EnumDef, MsgDef, ProtoDoc, ServiceDef, SourceKind, OPTIONS_REL, PROTO_REL,
-};
+use crate::core::proto_doc::{self, EnumDef, MsgDef, ProtoDoc, ServiceDef, SourceKind, OPTIONS_REL, PROTO_REL};
 use crate::theme::{mix, Pal};
 use crate::widgets::*;
 use eframe::egui::{self, text::LayoutJob, Color32, FontId, RichText, TextFormat};
@@ -98,11 +96,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             }
             SourceKind::Embedded => {
                 badge(ui, &p, "встроенный снимок", p.accent);
-                ui.label(
-                    RichText::new("папка прошивки не найдена — показана копия из сборки")
-                        .small()
-                        .color(p.muted),
-                );
+                ui.label(RichText::new("папка прошивки не найдена — показана копия из сборки").small().color(p.muted));
             }
             SourceKind::Missing => {
                 badge(ui, &p, "proto не найден", p.err);
@@ -127,7 +121,8 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         ui.selectable_value(&mut st.tab, Tab::Framing, "Кадр TCP и C-код");
 
         ui.separator();
-        if ui.button("↻ Обновить").on_hover_text("Перечитать device_control.proto и .options с диска").clicked() {
+        if ui.button("↻ Обновить").on_hover_text("Перечитать device_control.proto и .options с диска").clicked()
+        {
             st.doc = Some(ProtoDoc::load(fw_dir.as_deref()));
         }
         if fw_dir.is_some() {
@@ -169,9 +164,7 @@ fn show_structure(ui: &mut egui::Ui, sh: &Shared, st: &mut St, doc: &ProtoDoc) {
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Поиск:").color(p.fg2));
         ui.add(
-            egui::TextEdit::singleline(&mut st.filter)
-                .desired_width(240.0)
-                .hint_text("имя, поле, тег, комментарий…"),
+            egui::TextEdit::singleline(&mut st.filter).desired_width(240.0).hint_text("имя, поле, тег, комментарий…"),
         );
         if !st.filter.is_empty() && ui.small_button("×").clicked() {
             st.filter.clear();
@@ -203,115 +196,103 @@ fn show_structure(ui: &mut egui::Ui, sh: &Shared, st: &mut St, doc: &ProtoDoc) {
 
     ui.horizontal_top(|ui| {
         // Левая колонка — список элементов .proto
-        ui.allocate_ui_with_layout(
-            egui::vec2(left_w, 580.0),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                egui::Frame::new()
-                    .fill(p.panel)
-                    .stroke(egui::Stroke::new(1.0, p.line))
-                    .corner_radius(10)
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("proto_nav_scroll")
-                            .max_height(560.0)
-                            .show(ui, |ui| {
-                                if !doc.services.is_empty() {
-                                    ui.label(RichText::new("СЕРВИС / RPC").small().strong().color(p.muted));
-                                    for s in &doc.services {
-                                        if !q.is_empty() && !matches_service(s, &q) {
-                                            continue;
-                                        }
-                                        let sel = st.sel == Sel::Service(s.name.clone());
-                                        let txt = RichText::new(format!("⚡ {}", s.name))
-                                            .monospace()
-                                            .color(if sel { p.accent } else { p.fg });
-                                        if ui.selectable_label(sel, txt).clicked() {
-                                            st.sel = Sel::Service(s.name.clone());
-                                        }
-                                    }
-                                    ui.add_space(8.0);
+        ui.allocate_ui_with_layout(egui::vec2(left_w, 580.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+            egui::Frame::new()
+                .fill(p.panel)
+                .stroke(egui::Stroke::new(1.0, p.line))
+                .corner_radius(10)
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt("proto_nav_scroll").max_height(560.0).show(ui, |ui| {
+                        if !doc.services.is_empty() {
+                            ui.label(RichText::new("СЕРВИС / RPC").small().strong().color(p.muted));
+                            for s in &doc.services {
+                                if !q.is_empty() && !matches_service(s, &q) {
+                                    continue;
                                 }
+                                let sel = st.sel == Sel::Service(s.name.clone());
+                                let txt = RichText::new(format!("⚡ {}", s.name)).monospace().color(if sel {
+                                    p.accent
+                                } else {
+                                    p.fg
+                                });
+                                if ui.selectable_label(sel, txt).clicked() {
+                                    st.sel = Sel::Service(s.name.clone());
+                                }
+                            }
+                            ui.add_space(8.0);
+                        }
 
-                                ui.label(
-                                    RichText::new(format!("СООБЩЕНИЯ ({})", doc.messages.len()))
-                                        .small()
-                                        .strong()
-                                        .color(p.muted),
-                                );
-                                for m in &doc.messages {
-                                    if !q.is_empty() && !matches_msg(m, &q) {
-                                        continue;
-                                    }
-                                    let sel = st.sel == Sel::Message(m.name.clone());
-                                    let has_lim = m.fields.iter().any(|f| !f.nanopb_limits.is_empty());
-                                    let label = if has_lim {
-                                        format!("{}  [{}]", m.name, m.fields.len())
-                                    } else {
-                                        format!("{}  ({})", m.name, m.fields.len())
-                                    };
-                                    let txt = RichText::new(label)
-                                        .monospace()
-                                        .small()
-                                        .color(if sel { p.accent } else { p.fg });
-                                    if ui.selectable_label(sel, txt).clicked() {
-                                        st.sel = Sel::Message(m.name.clone());
-                                    }
-                                }
+                        ui.label(
+                            RichText::new(format!("СООБЩЕНИЯ ({})", doc.messages.len()))
+                                .small()
+                                .strong()
+                                .color(p.muted),
+                        );
+                        for m in &doc.messages {
+                            if !q.is_empty() && !matches_msg(m, &q) {
+                                continue;
+                            }
+                            let sel = st.sel == Sel::Message(m.name.clone());
+                            let has_lim = m.fields.iter().any(|f| !f.nanopb_limits.is_empty());
+                            let label = if has_lim {
+                                format!("{}  [{}]", m.name, m.fields.len())
+                            } else {
+                                format!("{}  ({})", m.name, m.fields.len())
+                            };
+                            let txt = RichText::new(label).monospace().small().color(if sel { p.accent } else { p.fg });
+                            if ui.selectable_label(sel, txt).clicked() {
+                                st.sel = Sel::Message(m.name.clone());
+                            }
+                        }
 
-                                ui.add_space(8.0);
-                                ui.label(
-                                    RichText::new(format!("ПЕРЕЧИСЛЕНИЯ ({})", doc.enums.len()))
-                                        .small()
-                                        .strong()
-                                        .color(p.muted),
-                                );
-                                for e in &doc.enums {
-                                    if !q.is_empty() && !matches_enum(e, &q) {
-                                        continue;
-                                    }
-                                    let sel = st.sel == Sel::Enum(e.name.clone());
-                                    let txt = RichText::new(format!("{}  ({})", e.name, e.values.len()))
-                                        .monospace()
-                                        .small()
-                                        .color(if sel { p.accent } else { p.fg2 });
-                                    if ui.selectable_label(sel, txt).clicked() {
-                                        st.sel = Sel::Enum(e.name.clone());
-                                    }
-                                }
-                            });
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(format!("ПЕРЕЧИСЛЕНИЯ ({})", doc.enums.len()))
+                                .small()
+                                .strong()
+                                .color(p.muted),
+                        );
+                        for e in &doc.enums {
+                            if !q.is_empty() && !matches_enum(e, &q) {
+                                continue;
+                            }
+                            let sel = st.sel == Sel::Enum(e.name.clone());
+                            let txt = RichText::new(format!("{}  ({})", e.name, e.values.len()))
+                                .monospace()
+                                .small()
+                                .color(if sel { p.accent } else { p.fg2 });
+                            if ui.selectable_label(sel, txt).clicked() {
+                                st.sel = Sel::Enum(e.name.clone());
+                            }
+                        }
                     });
-            },
-        );
+                });
+        });
 
         ui.add_space(10.0);
 
         // Правая колонка — детальная карточка выбранного элемента
-        ui.allocate_ui_with_layout(
-            egui::vec2(right_w, 580.0),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.set_min_width(right_w);
-                match st.sel.clone() {
-                    Sel::Service(name) => {
-                        if let Some(s) = doc.services.iter().find(|x| x.name == name) {
-                            show_service_card(ui, sh, st, s);
-                        }
-                    }
-                    Sel::Message(name) => {
-                        if let Some(m) = doc.messages.iter().find(|x| x.name == name) {
-                            show_message_card(ui, sh, st, doc, m);
-                        }
-                    }
-                    Sel::Enum(name) => {
-                        if let Some(e) = doc.enums.iter().find(|x| x.name == name) {
-                            show_enum_card(ui, sh, st, e);
-                        }
+        ui.allocate_ui_with_layout(egui::vec2(right_w, 580.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.set_min_width(right_w);
+            match st.sel.clone() {
+                Sel::Service(name) => {
+                    if let Some(s) = doc.services.iter().find(|x| x.name == name) {
+                        show_service_card(ui, sh, st, s);
                     }
                 }
-            },
-        );
+                Sel::Message(name) => {
+                    if let Some(m) = doc.messages.iter().find(|x| x.name == name) {
+                        show_message_card(ui, sh, st, doc, m);
+                    }
+                }
+                Sel::Enum(name) => {
+                    if let Some(e) = doc.enums.iter().find(|x| x.name == name) {
+                        show_enum_card(ui, sh, st, e);
+                    }
+                }
+            }
+        });
     });
 }
 
@@ -354,19 +335,11 @@ fn show_service_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, s: &ServiceDef
                 } else {
                     badge(ui, &p, "только gRPC", p.muted);
                 }
-                let req_lbl = if rpc.req_stream {
-                    format!("stream {}", rpc.req)
-                } else {
-                    rpc.req.clone()
-                };
+                let req_lbl = if rpc.req_stream { format!("stream {}", rpc.req) } else { rpc.req.clone() };
                 if ui.link(RichText::new(req_lbl).monospace()).clicked() {
                     st.sel = Sel::Message(rpc.req.clone());
                 }
-                let resp_lbl = if rpc.resp_stream {
-                    format!("stream {}", rpc.resp)
-                } else {
-                    rpc.resp.clone()
-                };
+                let resp_lbl = if rpc.resp_stream { format!("stream {}", rpc.resp) } else { rpc.resp.clone() };
                 if ui.link(RichText::new(resp_lbl).monospace()).clicked() {
                     st.sel = Sel::Message(rpc.resp.clone());
                 }
@@ -406,25 +379,24 @@ fn show_message_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, doc: &ProtoDoc
         if m.fields.is_empty() {
             hint(ui, &p, "Пустое сообщение (без полей).");
         } else {
-            egui::Grid::new(("proto_msg_grid", &m.name))
-                .striped(true)
-                .num_columns(6)
-                .spacing([10.0, 5.0])
-                .show(ui, |ui| {
+            egui::Grid::new(("proto_msg_grid", &m.name)).striped(true).num_columns(6).spacing([10.0, 5.0]).show(
+                ui,
+                |ui| {
                     for h in ["Тег", "Wire hex", "Тип", "Поле", "nanopb (.options)", "Описание"] {
                         ui.label(RichText::new(h).strong().color(p.fg2));
                     }
                     ui.end_row();
                     for f in &m.fields {
-                        let is_enum = doc.has_enum(&f.ty)
-                            || m.nested_enums.iter().any(|ne| ne.name == f.ty);
+                        let is_enum = doc.has_enum(&f.ty) || m.nested_enums.iter().any(|ne| ne.name == f.ty);
                         let wire_hex = proto_doc::wire_tag_hex(f.tag, &f.ty, f.repeated, f.is_map, is_enum);
                         let wire_tip = proto_doc::wire_type_label(&f.ty, f.is_map, is_enum);
 
                         if ui
                             .add(
-                                egui::Label::new(RichText::new(format!("={}", f.tag)).monospace().strong().color(p.clk))
-                                    .sense(egui::Sense::click()),
+                                egui::Label::new(
+                                    RichText::new(format!("={}", f.tag)).monospace().strong().color(p.clk),
+                                )
+                                .sense(egui::Sense::click()),
                             )
                             .on_hover_text(format!("Перейти к строке {} в .proto", f.line))
                             .clicked()
@@ -473,16 +445,13 @@ fn show_message_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, doc: &ProtoDoc
                         ui.add(egui::Label::new(RichText::new(&f.comment).small().color(p.fg2)).wrap());
                         ui.end_row();
                     }
-                });
+                },
+            );
         }
 
         for ne in &m.nested_enums {
             ui.add_space(10.0);
-            ui.label(
-                RichText::new(format!("Вложенный enum {}.{}", m.name, ne.name))
-                    .strong()
-                    .color(p.fg),
-            );
+            ui.label(RichText::new(format!("Вложенный enum {}.{}", m.name, ne.name)).strong().color(p.fg));
             ui.add_space(4.0);
             show_enum_table(ui, &p, st, ne);
         }
@@ -512,11 +481,9 @@ fn show_enum_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, e: &EnumDef) {
 }
 
 fn show_enum_table(ui: &mut egui::Ui, p: &Pal, st: &mut St, e: &EnumDef) {
-    egui::Grid::new(("proto_enum_grid", &e.name, e.line))
-        .striped(true)
-        .num_columns(3)
-        .spacing([14.0, 4.0])
-        .show(ui, |ui| {
+    egui::Grid::new(("proto_enum_grid", &e.name, e.line)).striped(true).num_columns(3).spacing([14.0, 4.0]).show(
+        ui,
+        |ui| {
             for h in ["Код", "Имя", "Описание"] {
                 ui.label(RichText::new(h).strong().color(p.fg2));
             }
@@ -536,7 +503,8 @@ fn show_enum_table(ui: &mut egui::Ui, p: &Pal, st: &mut St, e: &EnumDef) {
                 ui.add(egui::Label::new(RichText::new(&v.comment).small().color(p.fg2)).wrap());
                 ui.end_row();
             }
-        });
+        },
+    );
 }
 
 fn show_options(ui: &mut egui::Ui, sh: &Shared, st: &mut St, doc: &ProtoDoc) {
@@ -589,7 +557,9 @@ fn show_options(ui: &mut egui::Ui, sh: &Shared, st: &mut St, doc: &ProtoDoc) {
             .corner_radius(8)
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
-                ui.add(egui::Label::new(RichText::new(&doc.raw_options).monospace().small().color(p.fg)).selectable(true));
+                ui.add(
+                    egui::Label::new(RichText::new(&doc.raw_options).monospace().small().color(p.fg)).selectable(true),
+                );
             });
     });
 }
@@ -632,47 +602,40 @@ fn show_source(ui: &mut egui::Ui, sh: &Shared, st: &mut St, doc: &ProtoDoc) {
             .corner_radius(8)
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
-                egui::ScrollArea::both()
-                    .id_salt("proto_raw_scroll")
-                    .max_height(560.0)
-                    .show(ui, |ui| {
-                        for (idx, line) in doc.raw_proto.lines().enumerate() {
-                            let ln = idx + 1;
-                            if !q.is_empty() && !line.to_lowercase().contains(&q) {
-                                continue;
-                            }
-                            let is_focus = st.focus_line == Some(ln);
-                            let resp = egui::Frame::new()
-                                .fill(if is_focus {
-                                    mix(p.accent, 22.0, p.panel2)
-                                } else {
-                                    Color32::TRANSPARENT
-                                })
-                                .inner_margin(egui::Margin::symmetric(4, 1))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        let num_txt = RichText::new(format!("{ln:>4}"))
-                                            .monospace()
-                                            .small()
-                                            .color(if is_focus { p.accent } else { p.muted });
-                                        if ui
-                                            .add(egui::Label::new(num_txt).sense(egui::Sense::click()))
-                                            .on_hover_text("Нажмите, чтобы отметить строку и открыть её в Zed")
-                                            .clicked()
-                                        {
-                                            st.focus_line = Some(ln);
-                                        }
-                                        ui.add_space(6.0);
-                                        let job = highlight_proto_line(line, &p);
-                                        ui.add(egui::Label::new(job).selectable(true));
-                                    });
-                                })
-                                .response;
-                            if is_focus && scroll_to {
-                                resp.scroll_to_me(Some(egui::Align::Center));
-                            }
+                egui::ScrollArea::both().id_salt("proto_raw_scroll").max_height(560.0).show(ui, |ui| {
+                    for (idx, line) in doc.raw_proto.lines().enumerate() {
+                        let ln = idx + 1;
+                        if !q.is_empty() && !line.to_lowercase().contains(&q) {
+                            continue;
                         }
-                    });
+                        let is_focus = st.focus_line == Some(ln);
+                        let resp = egui::Frame::new()
+                            .fill(if is_focus { mix(p.accent, 22.0, p.panel2) } else { Color32::TRANSPARENT })
+                            .inner_margin(egui::Margin::symmetric(4, 1))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let num_txt = RichText::new(format!("{ln:>4}"))
+                                        .monospace()
+                                        .small()
+                                        .color(if is_focus { p.accent } else { p.muted });
+                                    if ui
+                                        .add(egui::Label::new(num_txt).sense(egui::Sense::click()))
+                                        .on_hover_text("Нажмите, чтобы отметить строку и открыть её в Zed")
+                                        .clicked()
+                                    {
+                                        st.focus_line = Some(ln);
+                                    }
+                                    ui.add_space(6.0);
+                                    let job = highlight_proto_line(line, &p);
+                                    ui.add(egui::Label::new(job).selectable(true));
+                                });
+                            })
+                            .response;
+                        if is_focus && scroll_to {
+                            resp.scroll_to_me(Some(egui::Align::Center));
+                        }
+                    }
+                });
             });
     });
 }
@@ -789,9 +752,7 @@ fn matches_enum(e: &EnumDef, q: &str) -> bool {
     e.name.to_lowercase().contains(q)
         || e.comment.to_lowercase().contains(q)
         || e.values.iter().any(|v| {
-            v.name.to_lowercase().contains(q)
-                || v.number.to_string() == q
-                || v.comment.to_lowercase().contains(q)
+            v.name.to_lowercase().contains(q) || v.number.to_string() == q || v.comment.to_lowercase().contains(q)
         })
 }
 
@@ -843,14 +804,37 @@ fn highlight_proto_line(line: &str, p: &Pal) -> LayoutJob {
             let word = &code[start..pos];
             let color = if matches!(
                 word,
-                "syntax" | "package" | "message" | "enum" | "service" | "rpc" | "returns" | "stream"
-                    | "oneof" | "repeated" | "optional" | "map" | "import" | "option"
+                "syntax"
+                    | "package"
+                    | "message"
+                    | "enum"
+                    | "service"
+                    | "rpc"
+                    | "returns"
+                    | "stream"
+                    | "oneof"
+                    | "repeated"
+                    | "optional"
+                    | "map"
+                    | "import"
+                    | "option"
             ) {
                 p.accent
             } else if matches!(
                 word,
-                "bool" | "string" | "bytes" | "float" | "double" | "int32" | "int64" | "uint32"
-                    | "uint64" | "sint32" | "sint64" | "fixed32" | "fixed64"
+                "bool"
+                    | "string"
+                    | "bytes"
+                    | "float"
+                    | "double"
+                    | "int32"
+                    | "int64"
+                    | "uint32"
+                    | "uint64"
+                    | "sint32"
+                    | "sint64"
+                    | "fixed32"
+                    | "fixed64"
             ) {
                 p.clk
             } else if word.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {

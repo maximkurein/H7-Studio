@@ -93,7 +93,9 @@ impl St {
                 let p = e.path();
                 let name = e.file_name().to_string_lossy().into_owned();
                 if p.is_dir() {
-                    if name.starts_with('.') || matches!(name.to_ascii_lowercase().as_str(), "build" | "target" | "debug" | "release") {
+                    if name.starts_with('.')
+                        || matches!(name.to_ascii_lowercase().as_str(), "build" | "target" | "debug" | "release")
+                    {
                         continue;
                     }
                     let mut child = FolderNode::default();
@@ -101,7 +103,10 @@ impl St {
                     if !child.files.is_empty() || !child.folders.is_empty() {
                         node.folders.insert(name, child);
                     }
-                } else if p.extension().and_then(|s| s.to_str()).is_some_and(|x| matches!(x, "c" | "h" | "proto" | "options" | "ld" | "s" | "ioc"))
+                } else if p
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|x| matches!(x, "c" | "h" | "proto" | "options" | "ld" | "s" | "ioc"))
                     || name.eq_ignore_ascii_case("Makefile")
                     || name.eq_ignore_ascii_case("CMakeLists.txt")
                     || name.eq_ignore_ascii_case("version.json")
@@ -149,13 +154,8 @@ impl St {
             }
             return;
         }
-        let mut tab = OpenTab {
-            rel: rel.to_string(),
-            lines: Vec::new(),
-            err: None,
-            highlight: line,
-            scroll: line.is_some(),
-        };
+        let mut tab =
+            OpenTab { rel: rel.to_string(), lines: Vec::new(), err: None, highlight: line, scroll: line.is_some() };
         reload_tab(root, &mut tab);
         self.tabs.push(tab);
         self.active_tab = Some(self.tabs.len() - 1);
@@ -193,7 +193,11 @@ fn index_c_functions(path: &Path, rel: &str, out: &mut Vec<FnItem>) {
         {
             continue;
         }
-        if !line.starts_with(' ') && !line.starts_with('\t') && trimmed.contains('(') && (trimmed.contains('{') || trimmed.ends_with(')')) {
+        if !line.starts_with(' ')
+            && !line.starts_with('\t')
+            && trimmed.contains('(')
+            && (trimmed.contains('{') || trimmed.ends_with(')'))
+        {
             if let Some(before) = trimmed.split('(').next() {
                 if let Some(name) = before.split_whitespace().last() {
                     let clean = name.trim_start_matches('*');
@@ -244,7 +248,9 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             i.events
                 .iter()
                 .filter_map(|e| match e {
-                    egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } if !modifiers.ctrl && !modifiers.command => {
+                    egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+                        if !modifiers.ctrl && !modifiers.command =>
+                    {
                         Some((modifiers.shift, *key))
                     }
                     _ => None,
@@ -275,7 +281,11 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         "Шаг идёт по инструкциям и исходнику. F5 продолжить, F6 пауза, F10/F11 шаг, F9 точка останова, Shift+F5 отключить. OpenOCD также отдаёт GDB :3333.",
     );
 
-    let help_lbl = if st.help { "✕ Скрыть описание SWD" } else { "ℹ Что такое SWD и как это работает" };
+    let help_lbl = if st.help {
+        "✕ Скрыть описание SWD"
+    } else {
+        "ℹ Что такое SWD и как это работает"
+    };
     if ui.button(help_lbl).clicked() {
         st.help = !st.help;
     }
@@ -304,10 +314,19 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             let txt = if dirty {
                 format!("⚠ Исходники в {} изменены после последней сборки виртуальной платы", root.display())
             } else {
-                format!("✓ Исходники прошивки: {} · {}", root.display(), if swd_connected { "SWD подключён" } else { "плата не сверена: нет ST-Link" })
+                format!(
+                    "✓ Исходники прошивки: {} · {}",
+                    root.display(),
+                    if swd_connected {
+                        "SWD подключён"
+                    } else {
+                        "плата не сверена: нет ST-Link"
+                    }
+                )
             };
             ui.label(RichText::new(txt).small().color(if dirty { p.warn } else { p.muted }));
-            if dirty && sh.st.vboard.is_some() && ui.small_button("⟳ Пересобрать виртуальную плату").clicked() {
+            if dirty && sh.st.vboard.is_some() && ui.small_button("⟳ Пересобрать виртуальную плату").clicked()
+            {
                 sh.job(Job::VRebuild(root.clone(), sh.cfg.vboard_pg14));
             }
         } else {
@@ -408,14 +427,16 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                     .hint_text("адрес: 0x08001234 (для HW breakpoint)"),
             );
             let parsed = parse_addr(&st.bp_input);
-            if ui.add_enabled(swd_connected && parsed.is_some(), egui::Button::new("Точка останова")).clicked() {
+            if ui.add_enabled(swd_connected && parsed.is_some(), egui::Button::new("Точка останова")).clicked()
+            {
                 if let Some(a) = parsed {
                     sh.job(Job::SwdBpSet(a));
                 }
             }
             if let Some(s) = &sh.st.swd {
                 for &bp in &s.breaks {
-                    if ui.small_button(format!("● 0x{bp:08x} ×")).on_hover_text("Снять точку останова").clicked() {
+                    if ui.small_button(format!("● 0x{bp:08x} ×")).on_hover_text("Снять точку останова").clicked()
+                    {
                         sh.job(Job::SwdBpClr(bp));
                     }
                 }
@@ -456,7 +477,12 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                         if cfsr == 0 && hfsr == 0 { p.ok } else { p.err },
                     );
                     if cfsr != 0 {
-                        ui.label(RichText::new(format!("MMFAR=0x{mmfar:08x} · BFAR=0x{bfar:08x}")).monospace().small().color(p.fg2));
+                        ui.label(
+                            RichText::new(format!("MMFAR=0x{mmfar:08x} · BFAR=0x{bfar:08x}"))
+                                .monospace()
+                                .small()
+                                .color(p.fg2),
+                        );
                     }
                 }
             }
@@ -543,22 +569,27 @@ fn sources_pane(ui: &mut egui::Ui, sh: &Shared, st: &mut St, fw_dir: Option<&Pat
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut st.tree_mode, TreeMode::Files, "Файлы");
                     ui.selectable_value(&mut st.tree_mode, TreeMode::Functions, "Функции");
-                    if ui.small_button("⟳").on_hover_text("Пересканировать исходники с диска").clicked() {
+                    if ui.small_button("⟳").on_hover_text("Пересканировать исходники с диска").clicked()
+                    {
                         st.rescan(root);
                     }
                 });
-                ui.add(
-                    egui::TextEdit::singleline(&mut st.query)
-                        .desired_width(240.0)
-                        .hint_text(if st.tree_mode == TreeMode::Files { "Имя файла или путь" } else { "Имя C-функции" }),
-                );
+                ui.add(egui::TextEdit::singleline(&mut st.query).desired_width(240.0).hint_text(
+                    if st.tree_mode == TreeMode::Files {
+                        "Имя файла или путь"
+                    } else {
+                        "Имя C-функции"
+                    },
+                ));
                 ui.add_space(4.0);
                 let q = st.query.trim().to_ascii_lowercase();
                 egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| match st.tree_mode {
                     TreeMode::Files => {
                         if !q.is_empty() {
                             for f in &st.all_files {
-                                if f.to_ascii_lowercase().contains(&q) && ui.selectable_label(false, RichText::new(f).monospace().small()).clicked() {
+                                if f.to_ascii_lowercase().contains(&q)
+                                    && ui.selectable_label(false, RichText::new(f).monospace().small()).clicked()
+                                {
                                     open_req = Some((f.clone(), None));
                                 }
                             }
@@ -572,7 +603,12 @@ fn sources_pane(ui: &mut egui::Ui, sh: &Shared, st: &mut St, fw_dir: Option<&Pat
                                 continue;
                             }
                             if ui
-                                .selectable_label(false, RichText::new(format!("{}  ({}:{})", f.name, short_name(&f.rel), f.line)).monospace().small())
+                                .selectable_label(
+                                    false,
+                                    RichText::new(format!("{}  ({}:{})", f.name, short_name(&f.rel), f.line))
+                                        .monospace()
+                                        .small(),
+                                )
                                 .clicked()
                             {
                                 open_req = Some((f.rel.clone(), Some(f.line)));
@@ -588,8 +624,12 @@ fn sources_pane(ui: &mut egui::Ui, sh: &Shared, st: &mut St, fw_dir: Option<&Pat
             card(ui, &p, "", |ui| {
                 let mut close_idx: Option<usize> = None;
                 ui.horizontal_wrapped(|ui| {
-                    if ui.small_button("К останову").on_hover_text("Перейти к app_step_10ms()").clicked() {
-                        open_req = Some(("app/app_main.c".into(), editor::find_line(&root.join("app/app_main.c"), "app_step_10ms(")));
+                    if ui.small_button("К останову").on_hover_text("Перейти к app_step_10ms()").clicked()
+                    {
+                        open_req = Some((
+                            "app/app_main.c".into(),
+                            editor::find_line(&root.join("app/app_main.c"), "app_step_10ms("),
+                        ));
                     }
                     for (i, tab) in st.tabs.iter().enumerate() {
                         let active = st.active_tab == Some(i);
@@ -621,7 +661,8 @@ fn sources_pane(ui: &mut egui::Ui, sh: &Shared, st: &mut St, fw_dir: Option<&Pat
 
                 if let Some(ci) = close_idx {
                     st.tabs.remove(ci);
-                    st.active_tab = if st.tabs.is_empty() { None } else { Some(ci.saturating_sub(1).min(st.tabs.len() - 1)) };
+                    st.active_tab =
+                        if st.tabs.is_empty() { None } else { Some(ci.saturating_sub(1).min(st.tabs.len() - 1)) };
                 }
 
                 if let Some(tab) = st.active_tab.and_then(|i| st.tabs.get_mut(i)) {
@@ -641,15 +682,26 @@ fn sources_pane(ui: &mut egui::Ui, sh: &Shared, st: &mut St, fw_dir: Option<&Pat
                                         if hl {
                                             let r = ui.available_rect_before_wrap();
                                             ui.painter().rect_filled(
-                                                egui::Rect::from_min_size(r.min, egui::vec2(r.width().max(500.0), 17.0)),
+                                                egui::Rect::from_min_size(
+                                                    r.min,
+                                                    egui::vec2(r.width().max(500.0), 17.0),
+                                                ),
                                                 2.0,
                                                 mix(p.accent, 20.0, p.panel),
                                             );
                                         }
-                                        ui.label(RichText::new(format!("{ln:4}")).monospace().small().color(if hl { p.accent } else { p.muted }));
+                                        ui.label(RichText::new(format!("{ln:4}")).monospace().small().color(if hl {
+                                            p.accent
+                                        } else {
+                                            p.muted
+                                        }));
                                         let lresp = ui.add(
-                                            egui::Label::new(RichText::new(line).monospace().small().color(if hl { p.fg } else { p.fg2 }))
-                                                .sense(egui::Sense::click()),
+                                            egui::Label::new(RichText::new(line).monospace().small().color(if hl {
+                                                p.fg
+                                            } else {
+                                                p.fg2
+                                            }))
+                                            .sense(egui::Sense::click()),
                                         );
                                         if lresp.clicked() {
                                             tab.highlight = Some(ln);
@@ -708,8 +760,16 @@ fn registers_pane(ui: &mut egui::Ui, sh: &Shared, st: &St) {
                 egui::Grid::new("core_regs").striped(true).num_columns(3).spacing([14.0, 4.0]).show(ui, |ui| {
                     for (name, val) in &s.core_regs {
                         let changed = st.prev_regs.iter().find(|r| &r.0 == name).is_some_and(|r| r.1 != *val);
-                        ui.label(RichText::new(name).monospace().strong().color(if changed { p.warn } else { p.accent }));
-                        ui.label(RichText::new(format!("0x{val:08x}")).monospace().color(if changed { p.warn } else { p.fg }));
+                        ui.label(RichText::new(name).monospace().strong().color(if changed {
+                            p.warn
+                        } else {
+                            p.accent
+                        }));
+                        ui.label(RichText::new(format!("0x{val:08x}")).monospace().color(if changed {
+                            p.warn
+                        } else {
+                            p.fg
+                        }));
                         ui.label(RichText::new(format!("{val}")).monospace().small().color(p.muted));
                         ui.end_row();
                     }
@@ -722,7 +782,9 @@ fn registers_pane(ui: &mut egui::Ui, sh: &Shared, st: &St) {
                 for (name, addr, val) in &s.regs {
                     ui.label(RichText::new(name).small().color(p.fg2));
                     ui.label(RichText::new(format!("0x{addr:08x}")).monospace().small().color(p.muted));
-                    ui.label(RichText::new(val.map(|v| format!("0x{v:08x}")).unwrap_or("—".into())).monospace().small());
+                    ui.label(
+                        RichText::new(val.map(|v| format!("0x{v:08x}")).unwrap_or("—".into())).monospace().small(),
+                    );
                     ui.end_row();
                 }
             });

@@ -75,17 +75,60 @@ fn map_tab(ui: &mut egui::Ui, sh: &Shared) {
     ui.add_space(8.0);
     card(ui, &p, "Ключевые буферы и секции прошивки app/", |ui| {
         egui::Grid::new("sec_tbl").num_columns(5).spacing([14.0, 5.0]).striped(true).show(ui, |ui| {
-            for h in ["Секция / структура", "Область", "Размер", "Назначение", "Код"] {
+            for h in ["Секция / структура", "Область", "Размер", "Назначение", "Код"]
+            {
                 ui.label(RichText::new(h).strong().color(p.fg2));
             }
             ui.end_row();
             let items: &[(&str, &str, &str, &str, &str, &str)] = &[
-                ("g_mem (4 окна памяти)", "AXI SRAM .bss", "8 КБ (4×2 КБ)", "RAM/ROM/EXT_RAM/EXT_ROM + таблица порогов THR1", "app/common/memory_proto.c", "UGCTL_MEM_REGION_SIZE"),
-                ("g_ring (event_log)", "AXI SRAM .bss", "~1 КБ (64 зап.)", "Кольцевой журнал событий (BOOT, ROLE_CHANGED, FAULT)", "app/common/event_log.c", "ugctl_event_log_push("),
-                ("g_fault (.noinit)", "D3 SRAM4 .noinit", "~96 Б", "Запись сбоя HardFault / WDT, переживает сброс МК", "app/diag/fault_record.c", "ugctl_fault_record_t"),
-                ("RTC->BKP0R", "Backup Domain", "4 Б", "Хранит last_role между запусками платы", "app/board/board_role.c", "hw_hal_backup_read"),
-                ("ugctl_dispatch_rpc стек", "Стек UgctlNet (4 КБ)", "~1.7 КБ пик", "Буферы ugctl_cmd_req/resp и block_status на стеке задачи", "app/dispatch/dispatch.c", "ugctl_dispatch_rpc("),
-                ("ETH DMA + LwIP pool", "D2 SRAM 0x3000_0000", "256 КБ MPU NC", "Дескрипторы ETH TX/RX и буферы сокетов LwIP", "docs/CUBEMX_SETUP.md", "0x30000000"),
+                (
+                    "g_mem (4 окна памяти)",
+                    "AXI SRAM .bss",
+                    "8 КБ (4×2 КБ)",
+                    "RAM/ROM/EXT_RAM/EXT_ROM + таблица порогов THR1",
+                    "app/common/memory_proto.c",
+                    "UGCTL_MEM_REGION_SIZE",
+                ),
+                (
+                    "g_ring (event_log)",
+                    "AXI SRAM .bss",
+                    "~1 КБ (64 зап.)",
+                    "Кольцевой журнал событий (BOOT, ROLE_CHANGED, FAULT)",
+                    "app/common/event_log.c",
+                    "ugctl_event_log_push(",
+                ),
+                (
+                    "g_fault (.noinit)",
+                    "D3 SRAM4 .noinit",
+                    "~96 Б",
+                    "Запись сбоя HardFault / WDT, переживает сброс МК",
+                    "app/diag/fault_record.c",
+                    "ugctl_fault_record_t",
+                ),
+                (
+                    "RTC->BKP0R",
+                    "Backup Domain",
+                    "4 Б",
+                    "Хранит last_role между запусками платы",
+                    "app/board/board_role.c",
+                    "hw_hal_backup_read",
+                ),
+                (
+                    "ugctl_dispatch_rpc стек",
+                    "Стек UgctlNet (4 КБ)",
+                    "~1.7 КБ пик",
+                    "Буферы ugctl_cmd_req/resp и block_status на стеке задачи",
+                    "app/dispatch/dispatch.c",
+                    "ugctl_dispatch_rpc(",
+                ),
+                (
+                    "ETH DMA + LwIP pool",
+                    "D2 SRAM 0x3000_0000",
+                    "256 КБ MPU NC",
+                    "Дескрипторы ETH TX/RX и буферы сокетов LwIP",
+                    "docs/CUBEMX_SETUP.md",
+                    "0x30000000",
+                ),
             ];
             for (name, area, sz, what, file, anchor) in items {
                 ui.label(RichText::new(*name).monospace().color(p.fg));
@@ -128,12 +171,17 @@ fn vectors_tab(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     let p = sh.pal;
     ui.horizontal(|ui| {
         ui.checkbox(&mut st.only_used, "только задействованные в прошивке");
-        hint(ui, &p, "FreeRTOS configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY = 5 (приоритеты 5..15 могут вызывать FromISR).");
+        hint(
+            ui,
+            &p,
+            "FreeRTOS configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY = 5 (приоритеты 5..15 могут вызывать FromISR).",
+        );
     });
     ui.add_space(4.0);
     card(ui, &p, "Таблица векторов Cortex-M7 / STM32H743 (VTOR = 0x0800_0000)", |ui| {
         egui::Grid::new("vec_tbl").num_columns(6).spacing([12.0, 5.0]).striped(true).show(ui, |ui| {
-            for h in ["IRQ", "Смещ.", "Вектор", "Приор.", "Назначение в прошивке", "Код"] {
+            for h in ["IRQ", "Смещ.", "Вектор", "Приор.", "Назначение в прошивке", "Код"]
+            {
                 ui.label(RichText::new(h).strong().color(p.fg2));
             }
             ui.end_row();

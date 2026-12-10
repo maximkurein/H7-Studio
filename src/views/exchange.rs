@@ -84,11 +84,10 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
 
     ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
-        ui.checkbox(&mut st.detailed_trace, "подробный разбор цепочки (от сети до ответа + Zed)")
-            .on_hover_text(
-                "При клике на любую строку журнала показывает все 5 этапов обработки в прошивке \
+        ui.checkbox(&mut st.detailed_trace, "подробный разбор цепочки (от сети до ответа + Zed)").on_hover_text(
+            "При клике на любую строку журнала показывает все 5 этапов обработки в прошивке \
                  (TCP → Protobuf → Диспетчер → Обработчик и шина → Ответ + CRC-16) с кнопками перехода в Zed.",
-            );
+        );
         ui.separator();
         ui.checkbox(&mut st.only_err, "только ошибки");
         ui.checkbox(&mut st.only_ext, "только внешние (EXT)");
@@ -169,9 +168,11 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                     if t.external {
                         badge(ui, &p, "EXT", p.clk);
                     }
-                    let req_txt = RichText::new(format!("0x{:02x} {}", t.tag, t.what))
-                        .monospace()
-                        .color(if is_sel { p.accent } else { p.fg });
+                    let req_txt = RichText::new(format!("0x{:02x} {}", t.tag, t.what)).monospace().color(if is_sel {
+                        p.accent
+                    } else {
+                        p.fg
+                    });
                     if ui.selectable_label(is_sel, req_txt).clicked() {
                         st.sel = if is_sel { None } else { Some(i) };
                     }
@@ -216,97 +217,97 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
 fn show_trace_panel(ui: &mut egui::Ui, sh: &Shared, t: &crate::worker::Txn, fw_dir: Option<&std::path::Path>) {
     let p = sh.pal;
     let steps = trace::build_trace(t);
-    card(
-        ui,
-        &p,
-        &format!("Подробный разбор: 0x{:02x} {} ({:.1} мс)", t.tag, t.what, t.ms),
-        |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if t.external {
-                    badge(ui, &p, "Внешний запрос (ugctl-node / UGCTL)", p.clk);
-                } else {
-                    badge(ui, &p, "Запрос H7 Studio", p.muted);
-                }
-                badge(ui, &p, if t.ok { "OK" } else { "ОШИБКА" }, if t.ok { p.ok } else { p.err });
-                ui.label(RichText::new(&t.result).color(p.fg2));
-                if ui.small_button("§ .proto").on_hover_text("Открыть схему этого сообщения в справочнике .proto").clicked() {
-                    let msg = match t.tag {
-                        frame::TAG_SEND_COMMAND => Some("CommandRequest".into()),
-                        frame::TAG_GET_DEVICES => Some("GetDeviceResponse".into()),
-                        frame::TAG_GET_BLOCK_STATUS => Some("GetBlockStatusResponse".into()),
-                        _ => None,
-                    };
-                    sh.act(Act::OpenProto(msg));
-                }
-            });
-            ui.add_space(6.0);
-
-            for s in &steps {
-                egui::Frame::new()
-                    .fill(p.panel2)
-                    .stroke(egui::Stroke::new(1.0, p.line))
-                    .corner_radius(8)
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            badge(ui, &p, &format!("Шаг {}", s.num), p.accent);
-                            ui.label(RichText::new(&s.title).strong().color(p.fg));
-                        });
-                        ui.add_space(2.0);
-                        para(ui, &p, &s.summary);
-                        if !s.details.is_empty() {
-                            ui.add_space(4.0);
-                            egui::Grid::new(("tr_det", s.num)).num_columns(2).spacing([14.0, 3.0]).show(ui, |ui| {
-                                for (k, v) in &s.details {
-                                    kv(ui, &p, k, v.as_str());
-                                }
-                            });
-                        }
-                        if !s.refs.is_empty() {
-                            ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("Код:").small().color(p.muted));
-                                for r in &s.refs {
-                                    let ln = r.resolve_line(fw_dir);
-                                    let loc = match ln {
-                                        Some(n) => format!("{}:{n}", r.rel_path),
-                                        None => r.rel_path.clone(),
-                                    };
-                                    egui::Frame::new()
-                                        .fill(mix(p.accent, 10.0, p.panel2))
-                                        .stroke(egui::Stroke::new(1.0, p.line2))
-                                        .corner_radius(6)
-                                        .inner_margin(egui::Margin::symmetric(6, 2))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.label(RichText::new(&r.label).small().strong().color(p.fg));
-                                                ui.label(RichText::new(&loc).monospace().small().color(p.muted));
-                                                if ui.small_button("Код").on_hover_text("Показать внутри H7 Studio").clicked() {
-                                                    sh.act(Act::OpenCode(r.rel_path.clone(), Some(r.anchor.clone())));
-                                                }
-                                                if ui
-                                                    .small_button("Zed")
-                                                    .on_hover_text(format!("Открыть {loc} в редакторе Zed"))
-                                                    .clicked()
-                                                {
-                                                    sh.act(Act::OpenZed(r.rel_path.clone(), Some(r.anchor.clone())));
-                                                }
-                                            });
-                                        });
-                                }
-                            });
-                        }
-                    });
-                ui.add_space(6.0);
+    card(ui, &p, &format!("Подробный разбор: 0x{:02x} {} ({:.1} мс)", t.tag, t.what, t.ms), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            if t.external {
+                badge(ui, &p, "Внешний запрос (ugctl-node / UGCTL)", p.clk);
+            } else {
+                badge(ui, &p, "Запрос H7 Studio", p.muted);
             }
+            badge(ui, &p, if t.ok { "OK" } else { "ОШИБКА" }, if t.ok { p.ok } else { p.err });
+            ui.label(RichText::new(&t.result).color(p.fg2));
+            if ui.small_button("§ .proto").on_hover_text("Открыть схему этого сообщения в справочнике .proto").clicked()
+            {
+                let msg = match t.tag {
+                    frame::TAG_SEND_COMMAND => Some("CommandRequest".into()),
+                    frame::TAG_GET_DEVICES => Some("GetDeviceResponse".into()),
+                    frame::TAG_GET_BLOCK_STATUS => Some("GetBlockStatusResponse".into()),
+                    _ => None,
+                };
+                sh.act(Act::OpenProto(msg));
+            }
+        });
+        ui.add_space(6.0);
 
-            if fw_dir.is_some() && sh.st.vboard.is_some() {
-                hint(
+        for s in &steps {
+            egui::Frame::new()
+                .fill(p.panel2)
+                .stroke(egui::Stroke::new(1.0, p.line))
+                .corner_radius(8)
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        badge(ui, &p, &format!("Шаг {}", s.num), p.accent);
+                        ui.label(RichText::new(&s.title).strong().color(p.fg));
+                    });
+                    ui.add_space(2.0);
+                    para(ui, &p, &s.summary);
+                    if !s.details.is_empty() {
+                        ui.add_space(4.0);
+                        egui::Grid::new(("tr_det", s.num)).num_columns(2).spacing([14.0, 3.0]).show(ui, |ui| {
+                            for (k, v) in &s.details {
+                                kv(ui, &p, k, v.as_str());
+                            }
+                        });
+                    }
+                    if !s.refs.is_empty() {
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Код:").small().color(p.muted));
+                            for r in &s.refs {
+                                let ln = r.resolve_line(fw_dir);
+                                let loc = match ln {
+                                    Some(n) => format!("{}:{n}", r.rel_path),
+                                    None => r.rel_path.clone(),
+                                };
+                                egui::Frame::new()
+                                    .fill(mix(p.accent, 10.0, p.panel2))
+                                    .stroke(egui::Stroke::new(1.0, p.line2))
+                                    .corner_radius(6)
+                                    .inner_margin(egui::Margin::symmetric(6, 2))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(&r.label).small().strong().color(p.fg));
+                                            ui.label(RichText::new(&loc).monospace().small().color(p.muted));
+                                            if ui
+                                                .small_button("Код")
+                                                .on_hover_text("Показать внутри H7 Studio")
+                                                .clicked()
+                                            {
+                                                sh.act(Act::OpenCode(r.rel_path.clone(), Some(r.anchor.clone())));
+                                            }
+                                            if ui
+                                                .small_button("Zed")
+                                                .on_hover_text(format!("Открыть {loc} в редакторе Zed"))
+                                                .clicked()
+                                            {
+                                                sh.act(Act::OpenZed(r.rel_path.clone(), Some(r.anchor.clone())));
+                                            }
+                                        });
+                                    });
+                            }
+                        });
+                    }
+                });
+            ui.add_space(6.0);
+        }
+
+        if fw_dir.is_some() && sh.st.vboard.is_some() {
+            hint(
                     ui,
                     &p,
                     "Цикл отладки: нажмите «Zed» на нужном шаге → поправьте C-код и сохраните (Ctrl+S) → нажмите «⟳ Пересобрать виртуальную плату» выше → повторите запрос в UGCTL.",
                 );
-            }
-        },
-    );
+        }
+    });
 }

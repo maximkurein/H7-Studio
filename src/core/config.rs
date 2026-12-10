@@ -28,6 +28,16 @@ pub struct Config {
     pub zed_exe: String,
     /// Открывать файл в Zed автоматически при остановке в SWD-отладке.
     pub zed_follow: bool,
+    /// Переподключаться к плате сама после обрыва (сброс, перепрошивка, кабель).
+    pub auto_reconnect: bool,
+    /// Устройства под наблюдением на экране «Регулировка».
+    pub watch: Vec<String>,
+    /// Период опроса наблюдаемых устройств, мс.
+    pub watch_ms: u64,
+    /// Предохранитель: WRITE на настоящей плате разрешён только после явного снятия.
+    pub write_guard: bool,
+    /// Писать лог USART3 и журнал обмена в папку сеансов.
+    pub record_session: bool,
 }
 
 impl Default for Config {
@@ -47,6 +57,11 @@ impl Default for Config {
             fw_dir: String::new(),
             zed_exe: String::new(),
             zed_follow: false,
+            auto_reconnect: true,
+            watch: vec![],
+            watch_ms: 1000,
+            write_guard: true,
+            record_session: true,
         }
     }
 }

@@ -176,7 +176,11 @@ fn draw_nucleo(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     cv.rect(20.0, 150.0, 62.0, 86.0, 6.0, mix(c_vcp, 20.0, pcb), Stroke::new(1.5, c_vcp));
     cv.text(51.0, 185.0, Align2::CENTER_CENTER, "CN1 USB", 10.5, silk);
     cv.text(51.0, 202.0, Align2::CENTER_CENTER, "PD8/PD9", 9.5, p.muted);
-    if cv.hit(ui, "cn1_usb", 20.0, 150.0, 62.0, 86.0).on_hover_text("ST-LINK V3 USB: прошивка SWD + лог USART3 (115200 8N1)").clicked() {
+    if cv
+        .hit(ui, "cn1_usb", 20.0, 150.0, 62.0, 86.0)
+        .on_hover_text("ST-LINK V3 USB: прошивка SWD + лог USART3 (115200 8N1)")
+        .clicked()
+    {
         st.selected = h743::PINS.iter().position(|x| x.signal.contains("USART3"));
     }
 
@@ -185,19 +189,18 @@ fn draw_nucleo(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     cv.text(135.0, 162.0, Align2::CENTER_TOP, "B1 USER (PC13)", 9.5, silk);
     cv.circle(135.0, 245.0, 15.0, Color32::from_rgb(0x3a, 0x3f, 0x4b), Stroke::new(1.5, silk));
     cv.text(135.0, 267.0, Align2::CENTER_TOP, "B2 RESET (NRST)", 9.5, silk);
-    if cv.hit(ui, "b2_rst", 115.0, 225.0, 40.0, 45.0).on_hover_text("Аппаратный сброс — повторно читает перемычку PG14").clicked() {
+    if cv
+        .hit(ui, "b2_rst", 115.0, 225.0, 40.0, 45.0)
+        .on_hover_text("Аппаратный сброс — повторно читает перемычку PG14")
+        .clicked()
+    {
         st.selected = h743::PINS.iter().position(|x| x.signal.contains("B1 USER"));
     }
 
     // Светодиоды LD1 / LD2 / LD3 (живые при виртуальной плате!)
     let leds = sh.st.vsnap.map(|s| s.leds).unwrap_or([0, 0, 0]);
-    for (idx, (lbl, bx, col_on)) in [
-        ("LD1 PB0", 255.0, p.ok),
-        ("LD2 PE1", 315.0, p.warn),
-        ("LD3 PB14", 375.0, p.err),
-    ]
-    .iter()
-    .enumerate()
+    for (idx, (lbl, bx, col_on)) in
+        [("LD1 PB0", 255.0, p.ok), ("LD2 PE1", 315.0, p.warn), ("LD3 PB14", 375.0, p.err)].iter().enumerate()
     {
         let on = leds[idx] != 0;
         let fill = if on { *col_on } else { mix(*col_on, 20.0, pcb) };
@@ -218,7 +221,11 @@ fn draw_nucleo(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     cv.text(920.0, 152.0, Align2::CENTER_CENTER, "RJ45 CN14", 11.5, silk);
     cv.text(920.0, 172.0, Align2::CENTER_CENTER, "LAN8742 RMII", 9.5, p.muted);
     cv.text(920.0, 190.0, Align2::CENTER_CENTER, ".50 / .51 / .59", 9.5, c_eth);
-    if cv.hit(ui, "eth_rj45", 865.0, 108.0, 110.0, 116.0).on_hover_text("Ethernet 100 Мбит (RMII): nanopb-TCP сервер платы").clicked() {
+    if cv
+        .hit(ui, "eth_rj45", 865.0, 108.0, 110.0, 116.0)
+        .on_hover_text("Ethernet 100 Мбит (RMII): nanopb-TCP сервер платы")
+        .clicked()
+    {
         st.selected = h743::PINS.iter().position(|x| x.group == "eth");
     }
 
@@ -247,12 +254,22 @@ fn draw_nucleo(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             || (st.filter == Filter::Exti && grp == "exti");
         let c = if active { group_color(&p, grp) } else { p.line2 };
         let sel = st.selected == Some(pin_idx);
-        let fill = if sel { mix(c, 30.0, pcb) } else if active { mix(c, 14.0, pcb) } else { p.panel2 };
+        let fill = if sel {
+            mix(c, 30.0, pcb)
+        } else if active {
+            mix(c, 14.0, pcb)
+        } else {
+            p.panel2
+        };
         let w = if grp == "bus16" { 205.0 } else { 155.0 };
         cv.rect(x, y, w, 46.0, 6.0, fill, Stroke::new(if sel { 2.4 } else { 1.3 }, c));
         cv.text(x + w / 2.0, y + 15.0, Align2::CENTER_CENTER, title, 11.0, if active { silk } else { p.muted });
         cv.text(x + w / 2.0, y + 32.0, Align2::CENTER_CENTER, sub, 9.5, if active { c } else { p.muted });
-        if cv.hit(ui, title, x, y, w, 46.0).on_hover_text(format!("{title} ({sub}) — нажмите для подробностей")).clicked() {
+        if cv
+            .hit(ui, title, x, y, w, 46.0)
+            .on_hover_text(format!("{title} ({sub}) — нажмите для подробностей"))
+            .clicked()
+        {
             st.selected = Some(pin_idx);
         }
     }

@@ -26,12 +26,7 @@ pub struct St {
 
 impl Default for St {
     fn default() -> Self {
-        St {
-            tab: Tab::Blocks,
-            block: "CORE",
-            pin_filter: String::new(),
-            baud: "115200".into(),
-        }
+        St { tab: Tab::Blocks, block: "CORE", pin_filter: String::new(), baud: "115200".into() }
     }
 }
 
@@ -182,7 +177,8 @@ fn memory_tab(ui: &mut egui::Ui, sh: &Shared) {
     let p = sh.pal;
     card(ui, &p, "Адресное пространство STM32H743ZIT6", |ui| {
         egui::Grid::new("mcu_mem").num_columns(5).spacing([14.0, 6.0]).striped(true).show(ui, |ui| {
-            for h in ["Регион", "Адрес", "Размер", "MPU / кэш", "Использование в прошивке БУ/БЗ"] {
+            for h in ["Регион", "Адрес", "Размер", "MPU / кэш", "Использование в прошивке БУ/БЗ"]
+            {
                 ui.label(RichText::new(h).strong().color(p.fg2));
             }
             ui.end_row();
@@ -200,29 +196,34 @@ fn memory_tab(ui: &mut egui::Ui, sh: &Shared) {
 
 fn clocks_tab(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     let p = sh.pal;
-    card(ui, &p, "Дерево тактирования STM32H743 (целевая конфигурация 480 МГц)", |ui| {
-        egui::Grid::new("clk_grid").num_columns(3).spacing([16.0, 5.0]).striped(true).show(ui, |ui| {
-            for h in ["Шина / источник", "Частота", "Назначение"] {
-                ui.label(RichText::new(h).strong().color(p.fg2));
-            }
-            ui.end_row();
-            for (k, f, n) in [
-                ("HSE (ST-LINK MCO / кварц)", "8 МГц", "Вход PLL1 (BYPASS на NUCLEO-H743ZI2)"),
-                ("SYSCLK (D1 CPU)", "480 МГц", "Ядро Cortex-M7, ITCM, DTCM, DWT->CYCCNT (480 тактов = 1 мкс)"),
-                ("HCLK (AXI / AHB1..4)", "240 МГц", "AXI SRAM, Flash, D2 SRAM, ETH MAC, GPIO"),
-                ("PCLK1 / PCLK2 / PCLK3 / PCLK4", "120 МГц", "USART1/2/3/6, SPI1/2, SYSCFG, EXTI"),
-                ("TIM6 (APB1 ×2)", "240 МГц", "Делитель 24000 → 1 кГц для HAL_IncTick()"),
-                ("LSI", "32 кГц", "IWDG1 (Prescaler 64, Reload 1000 ≈ 2000 мс)"),
-                ("LSE (PC14/PC15)", "32.768 кГц", "RTC и backup-регистр BKP0R (last_role)"),
-                ("ETH RMII REF_CLK", "50 МГц", "От внешнего генератора PHY LAN8742A"),
-            ] {
-                ui.label(RichText::new(k).color(p.fg));
-                ui.label(RichText::new(f).monospace().strong().color(p.clk));
-                ui.label(RichText::new(n).color(p.fg2));
+    card(
+        ui,
+        &p,
+        "Дерево тактирования STM32H743 (целевая конфигурация 480 МГц)",
+        |ui| {
+            egui::Grid::new("clk_grid").num_columns(3).spacing([16.0, 5.0]).striped(true).show(ui, |ui| {
+                for h in ["Шина / источник", "Частота", "Назначение"] {
+                    ui.label(RichText::new(h).strong().color(p.fg2));
+                }
                 ui.end_row();
-            }
-        });
-    });
+                for (k, f, n) in [
+                    ("HSE (ST-LINK MCO / кварц)", "8 МГц", "Вход PLL1 (BYPASS на NUCLEO-H743ZI2)"),
+                    ("SYSCLK (D1 CPU)", "480 МГц", "Ядро Cortex-M7, ITCM, DTCM, DWT->CYCCNT (480 тактов = 1 мкс)"),
+                    ("HCLK (AXI / AHB1..4)", "240 МГц", "AXI SRAM, Flash, D2 SRAM, ETH MAC, GPIO"),
+                    ("PCLK1 / PCLK2 / PCLK3 / PCLK4", "120 МГц", "USART1/2/3/6, SPI1/2, SYSCFG, EXTI"),
+                    ("TIM6 (APB1 ×2)", "240 МГц", "Делитель 24000 → 1 кГц для HAL_IncTick()"),
+                    ("LSI", "32 кГц", "IWDG1 (Prescaler 64, Reload 1000 ≈ 2000 мс)"),
+                    ("LSE (PC14/PC15)", "32.768 кГц", "RTC и backup-регистр BKP0R (last_role)"),
+                    ("ETH RMII REF_CLK", "50 МГц", "От внешнего генератора PHY LAN8742A"),
+                ] {
+                    ui.label(RichText::new(k).color(p.fg));
+                    ui.label(RichText::new(f).monospace().strong().color(p.clk));
+                    ui.label(RichText::new(n).color(p.fg2));
+                    ui.end_row();
+                }
+            });
+        },
+    );
     ui.add_space(8.0);
     card(ui, &p, "Калькулятор USART BRR (PCLK = 120 МГц)", |ui| {
         ui.horizontal(|ui| {
@@ -257,7 +258,9 @@ fn pins_tab(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     let p = sh.pal;
     ui.horizontal(|ui| {
         ui.label("Фильтр:");
-        ui.add(egui::TextEdit::singleline(&mut st.pin_filter).desired_width(260.0).hint_text("PG14, SPI, USART, 1-Wire…"));
+        ui.add(
+            egui::TextEdit::singleline(&mut st.pin_filter).desired_width(260.0).hint_text("PG14, SPI, USART, 1-Wire…"),
+        );
         if ui.button("Очистить").clicked() {
             st.pin_filter.clear();
         }
@@ -274,7 +277,8 @@ fn pins_tab(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             }
             ui.end_row();
             for pin in h743::PINS {
-                let hay = format!("{} {} {} {} {}", pin.pin, pin.signal, pin.periph, pin.board_ic, pin.note).to_ascii_lowercase();
+                let hay = format!("{} {} {} {} {}", pin.pin, pin.signal, pin.periph, pin.board_ic, pin.note)
+                    .to_ascii_lowercase();
                 if !q.is_empty() && !hay.contains(&q) {
                     continue;
                 }

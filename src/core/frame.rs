@@ -99,6 +99,18 @@ pub fn decode_read_data(rd: &[u8]) -> Option<ReadData> {
     Some(ReadData { block_id: rd[0], body, crc_ok, meaning })
 }
 
+/// Число из `read_data`, если его можно показать на графике: 1 байт или float BE.
+pub fn value_of(d: &ReadData) -> Option<f64> {
+    match d.body.len() {
+        1 => Some(d.body[0] as f64),
+        4 => {
+            let f = f32::from_be_bytes([d.body[0], d.body[1], d.body[2], d.body[3]]);
+            (f.is_finite() && f.abs() < 1e6).then_some(f as f64)
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

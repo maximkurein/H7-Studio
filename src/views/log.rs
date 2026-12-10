@@ -33,6 +33,11 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         if ui.button("Очистить").clicked() {
             sh.job(Job::ClearLog);
         }
+        if let Some(d) = &sh.st.session_dir {
+            if ui.button("📁 Файл сеанса").on_hover_text(format!("{d}/log.txt")).clicked() {
+                sh.act(crate::app::Act::Reveal(d.into()));
+            }
+        }
         let src = match (&sh.st.log_port, sh.st.vboard.is_some()) {
             (Some(lp), _) => format!("порт {lp}"),
             (None, true) => "виртуальная плата".into(),
@@ -52,7 +57,9 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                     (!st.hide_status || !l.text.contains("GetBlockStatus"))
                         && (st.filter.is_empty() || l.text.contains(&st.filter))
                 }) {
-                    let c = if l.text.contains("FAULT")
+                    let c = if l.text.starts_with("=== студия") {
+                        p.warn
+                    } else if l.text.contains("FAULT")
                         || l.text.contains("failed")
                         || l.text.contains("UNDEFINED")
                         || l.text.contains("ERROR")

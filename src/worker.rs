@@ -7,6 +7,7 @@ use crate::core::frame::{self, ReadData};
 use crate::core::openocd::{OcdConfig, OpenOcd};
 use crate::core::pb::{self, DeviceNode, GetBlockStatusResponse};
 use crate::core::serial::LogPort;
+use crate::core::session::Session;
 use crate::core::vboard::{self, Pg14, Snapshot, VBoard, VEvent};
 use eframe::egui;
 use prost::Message;
@@ -87,6 +88,99 @@ pub struct SwdView {
     pub log: Vec<String>,
 }
 
+/// Качество связи с платой с момента подключения.
+#[derive(Clone, Debug, Default)]
+pub struct LinkQ {
+    pub last_ms: f64,
+    pub avg_ms: f64,
+    pub max_ms: f64,
+    pub ok: u64,
+    pub err: u64,
+    /// Сколько раз связь восстанавливалась сама.
+    pub reconnects: u32,
+}
+
+impl LinkQ {
+    fn note(&mut self, ms: f64, ok: bool) {
+        if ok {
+            self.ok += 1;
+            self.last_ms = ms;
+            self.max_ms = self.max_ms.max(ms);
+            self.avg_ms = if self.ok == 1 { ms } else { self.avg_ms * 0.9 + ms * 0.1 };
+        } else {
+            self.err += 1;
+        }
+    }
+}
+
+/// Автопереподключение после обрыва.
+#[derive(Clone, Debug)]
+pub struct Reconnect {
+    pub addr: String,
+    pub attempts: u32,
+    pub last_err: String,
+}
+
+/// Устройство под наблюдением: последнее значение и история для графика.
+#[derive(Clone, Debug)]
+pub struct WatchItem {
+    pub id: String,
+    pub text: String,
+    pub value: Option<f64>,
+    pub crc_ok: bool,
+    pub ok: bool,
+    pub t: f64,
+    pub ms: f64,
+    pub hist: VecDeque<(f64, f64)>,
+}
+
+impl WatchItem {
+    fn new(id: &str) -> WatchItem {
+        WatchItem {
+            id: id.to_string(),
+            text: "—".into(),
+            value: None,
+            crc_ok: true,
+            ok: false,
+            t: 0.0,
+            ms: 0.0,
+            hist: VecDeque::new(),
+        }
+    }
+}
+
+/// Запись в журнал регулировки: было → задано → прочитано обратно.
+#[derive(Clone, Debug)]
+pub struct WriteRec {
+    pub t: f64,
+    pub device: String,
+    pub before: Option<f64>,
+    pub before_text: String,
+    pub requested: String,
+    pub requested_v: Option<f64>,
+    pub readback: Option<f64>,
+    pub readback_text: String,
+    pub status: i32,
+    pub message: String,
+    pub ms: f64,
+}
+
+impl WriteRec {
+    /// Записалось и прочиталось то, что просили (с точностью до ступени).
+    pub fn verified(&self) -> Option<bool> {
+        if self.status != 1 {
+            return Some(false);
+        }
+        let (Some(want), Some(got)) = (self.requested_v, self.readback) else { return None };
+        let tol = if catalog::kind_of(&self.device) == catalog::Kind::Db {
+            catalog::att_spec(&self.device).0 as f64 / 2.0 + 1e-3
+        } else {
+            0.01
+        };
+        Some((want - got).abs() <= tol)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct State {
     /// Адрес, к которому подключены, и подключены ли к виртуальной плате.
@@ -113,6 +207,17 @@ pub struct State {
     pub busy: Option<String>,
     pub toasts: Vec<(Tone, String)>,
     pub rev: u64,
+    pub link_q: LinkQ,
+    pub reconnect: Option<Reconnect>,
+    pub auto_reconnect: bool,
+    pub watch: Vec<WatchItem>,
+    pub watch_ms: u64,
+    pub writes: VecDeque<WriteRec>,
+    pub session_dir: Option<String>,
+    /// Подсказка по сети компьютера, если плата не находится.
+    pub net_hint: Option<String>,
+    /// Последние прочитанные значения регулируемых устройств (аттенюаторы, ключи).
+    pub known: std::collections::HashMap<String, f64>,
 }
 
 impl State {
@@ -168,6 +273,23 @@ pub enum Job {
     ClearLog,
     Timeout(u64),
     PollMs(u64),
+    /// Найти плату: опросить адреса всех ролей и подключиться к той, что ответила.
+    Discover(Vec<(Role, String)>),
+    AutoReconnect(bool),
+    /// Список наблюдаемых устройств (порядок сохраняется).
+    WatchSet(Vec<String>),
+    WatchMs(u64),
+    WatchClear,
+    /// Регулировка: READ (было) → WRITE → READ (стало), запись в журнал.
+    Adjust {
+        device: String,
+        payload: pb::Payload,
+        requested: String,
+        value: Option<f64>,
+    },
+    ClearWrites,
+    /// Писать сеанс в файлы.
+    Record(bool),
 }
 
 pub struct Worker {
@@ -217,6 +339,18 @@ struct Io {
     last_poll: Instant,
     last_v: Instant,
     last_swd: Instant,
+    /// Куда подключаться заново после обрыва: (адрес, виртуальная, роль).
+    want: Option<(String, bool, Option<Role>)>,
+    auto_rc: bool,
+    rc_attempts: u32,
+    rc_next: Instant,
+    watch: Vec<String>,
+    watch_every: Duration,
+    last_watch: Instant,
+    session: Option<Session>,
+    last_flush: Instant,
+    /// Обрыв ожидаем (проверка битого кадра): не считать его потерей связи.
+    expect_close: bool,
 }
 
 impl Io {
@@ -235,6 +369,16 @@ impl Io {
             last_poll: Instant::now(),
             last_v: Instant::now(),
             last_swd: Instant::now(),
+            want: None,
+            auto_rc: true,
+            rc_attempts: 0,
+            rc_next: Instant::now(),
+            watch: vec![],
+            watch_every: Duration::from_millis(1000),
+            last_watch: Instant::now(),
+            session: None,
+            last_flush: Instant::now(),
+            expect_close: false,
         }
     }
 
@@ -278,6 +422,11 @@ impl Io {
             let events = vboard::take_events();
             let snap = vboard::snapshot();
             let t = self.now();
+            if let Some(ses) = &mut self.session {
+                for l in &lines {
+                    ses.log("V", l);
+                }
+            }
             self.edit(|st| {
                 st.vsnap = Some(snap);
                 push_log(st, t, LogSrc::Virtual, lines);
@@ -287,6 +436,11 @@ impl Io {
         let lines: Vec<String> = std::mem::take(&mut *self.log_sink.lock().unwrap_or_else(|e| e.into_inner()));
         if !lines.is_empty() {
             let t = self.now();
+            if let Some(ses) = &mut self.session {
+                for l in &lines {
+                    ses.log("U", l);
+                }
+            }
             self.edit(|st| push_log(st, t, LogSrc::Port, lines));
         }
         let err = self.log_port.as_ref().and_then(|lp| lp.error.lock().unwrap_or_else(|e| e.into_inner()).take());
@@ -298,6 +452,19 @@ impl Io {
         if self.client.is_some() && !self.poll.is_zero() && self.last_poll.elapsed() >= self.poll {
             self.last_poll = Instant::now();
             self.status(false);
+        }
+        if self.client.is_some() && !self.watch.is_empty() && self.last_watch.elapsed() >= self.watch_every {
+            self.last_watch = Instant::now();
+            self.watch_poll();
+        }
+        if self.client.is_none() && self.auto_rc && self.want.is_some() && Instant::now() >= self.rc_next {
+            self.try_reconnect();
+        }
+        if self.last_flush.elapsed() > Duration::from_secs(2) {
+            self.last_flush = Instant::now();
+            if let Some(ses) = &mut self.session {
+                ses.flush();
+            }
         }
         if self.ocd.is_some() && self.last_swd.elapsed() > Duration::from_millis(700) {
             self.last_swd = Instant::now();
@@ -338,6 +505,7 @@ impl Io {
             }
             Job::Disconnect => {
                 self.client = None;
+                self.want = None;
                 vboard::set_studio_peer(None);
                 self.edit(|st| {
                     st.link = None;
@@ -356,7 +524,11 @@ impl Io {
                         st.status = None;
                     });
                 }
+                if self.want.as_ref().is_some_and(|w| w.1) {
+                    self.want = None;
+                }
                 self.edit(|st| {
+                    st.reconnect = None;
                     st.vboard = None;
                     st.vsnap = None;
                 });
@@ -396,7 +568,7 @@ impl Io {
                             st.vboard_last_build = Some(msg.clone());
                             st.vboard_build_err = None;
                             st.vsnap = Some(snap);
-                            push_log(st, t, LogSrc::Virtual, vec![format!("=== LIVE RELOAD: {msg} ===")] );
+                            push_log(st, t, LogSrc::Virtual, vec![format!("=== LIVE RELOAD: {msg} ===")]);
                             push_log(st, t, LogSrc::Virtual, lines);
                         });
                         if self.client.is_some() {
@@ -680,45 +852,350 @@ impl Io {
             Job::ClearLog => self.edit(|st| st.log.clear()),
             Job::Timeout(ms) => self.timeout = Duration::from_millis(ms.max(100)),
             Job::PollMs(ms) => self.poll = Duration::from_millis(ms),
+            Job::Discover(addrs) => self.discover(addrs),
+            Job::AutoReconnect(on) => {
+                self.auto_rc = on;
+                self.edit(|st| {
+                    st.auto_reconnect = on;
+                    if !on {
+                        st.reconnect = None;
+                    }
+                });
+            }
+            Job::WatchSet(ids) => {
+                self.watch = ids.clone();
+                self.edit(|st| {
+                    let mut old = std::mem::take(&mut st.watch);
+                    st.watch = ids
+                        .iter()
+                        .map(|id| match old.iter().position(|w| &w.id == id) {
+                            Some(i) => old.swap_remove(i),
+                            None => WatchItem::new(id),
+                        })
+                        .collect();
+                });
+                self.last_watch = Instant::now() - self.watch_every;
+            }
+            Job::WatchMs(ms) => {
+                self.watch_every = Duration::from_millis(ms.max(100));
+                self.edit(|st| st.watch_ms = ms.max(100));
+            }
+            Job::WatchClear => self.edit(|st| {
+                for w in &mut st.watch {
+                    w.hist.clear();
+                }
+            }),
+            Job::Adjust { device, payload, requested, value } => self.adjust(&device, payload, requested, value),
+            Job::ClearWrites => self.edit(|st| st.writes.clear()),
+            Job::Record(on) => {
+                if on && self.session.is_none() {
+                    match Session::open() {
+                        Ok(s) => {
+                            let d = s.dir.display().to_string();
+                            self.session = Some(s);
+                            self.edit(|st| st.session_dir = Some(d));
+                        }
+                        Err(e) => self.toast(Tone::Warn, format!("Запись сеанса не начата: {e}")),
+                    }
+                } else if !on {
+                    self.session = None;
+                    self.edit(|st| st.session_dir = None);
+                }
+            }
         }
     }
 
     fn connect(&mut self, addr: &str, virt: bool, role: Option<Role>) {
+        self.connect_ex(addr, virt, role, false);
+    }
+
+    /// Подключение. `quiet` — попытка автопереподключения: без тоста об ошибке.
+    fn connect_ex(&mut self, addr: &str, virt: bool, role: Option<Role>, quiet: bool) -> bool {
         self.client = None;
         vboard::set_studio_peer(None);
-        match Client::connect(addr, self.timeout) {
+        let timeout = if quiet { self.timeout.min(Duration::from_millis(800)) } else { self.timeout };
+        match Client::connect(addr, timeout) {
             Ok(c) => {
                 if virt {
                     vboard::set_studio_peer(c.local_addr());
                 }
                 self.client = Some(c);
+                let same = self.want.as_ref().is_some_and(|w| w.0 == addr);
+                self.want = Some((addr.to_string(), virt, role));
+                self.rc_attempts = 0;
                 let a = addr.to_string();
                 self.edit(|st| {
                     st.link = Some(a);
                     st.link_virtual = virt;
                     st.link_role = role;
                     st.status_err = None;
+                    st.reconnect = None;
+                    st.net_hint = None;
+                    let rc = if same && quiet {
+                        st.link_q.reconnects + 1
+                    } else if same {
+                        st.link_q.reconnects
+                    } else {
+                        0
+                    };
+                    st.link_q = LinkQ { reconnects: rc, ..Default::default() };
                 });
                 self.status(true);
                 self.devices();
-                self.toast(Tone::Ok, format!("Подключено: {addr}{}", if virt { " (виртуальная плата)" } else { "" }));
+                self.last_watch = Instant::now() - self.watch_every;
+                if quiet {
+                    self.toast(Tone::Ok, format!("Связь восстановлена: {addr}"));
+                    let line = format!("=== студия: связь с {addr} восстановлена ===");
+                    let t = self.now();
+                    if let Some(ses) = &mut self.session {
+                        ses.log("S", &line);
+                    }
+                    self.edit(|st| push_log(st, t, LogSrc::External, vec![line]));
+                } else {
+                    self.toast(
+                        Tone::Ok,
+                        format!("Подключено: {addr}{}", if virt { " (виртуальная плата)" } else { "" }),
+                    );
+                }
+                true
             }
             Err(e) => {
+                if quiet {
+                    return false;
+                }
+                let hint = if virt { None } else { net_hint(addr) };
                 self.edit(|st| {
                     st.link = None;
                     st.status_err = Some(e.clone());
+                    st.net_hint = hint;
                 });
                 self.toast(Tone::Err, format!("Нет связи: {e}"));
+                false
             }
         }
+    }
+
+    /// Связь оборвалась посреди обмена: запомнить и, если можно, ждать платы обратно.
+    fn lost(&mut self, e: String) {
+        if self.client.is_none() {
+            return;
+        }
+        self.client = None;
+        if self.expect_close {
+            return;
+        }
+        let rc = self.auto_rc && self.want.is_some();
+        self.rc_attempts = 0;
+        self.rc_next = Instant::now() + Duration::from_millis(300);
+        let addr = self.want.as_ref().map(|w| w.0.clone()).unwrap_or_default();
+        let t = self.now();
+        let line = format!("=== студия: связь с {addr} потеряна: {e} ===");
+        if let Some(ses) = &mut self.session {
+            ses.log("S", &line);
+        }
+        self.edit(|st| {
+            st.link = None;
+            st.status_err = Some(e.clone());
+            st.link_q.err += 1;
+            st.reconnect = rc.then(|| Reconnect { addr: addr.clone(), attempts: 0, last_err: e.clone() });
+            push_log(st, t, LogSrc::External, vec![line]);
+        });
+        self.toast(
+            Tone::Warn,
+            if rc {
+                format!("Связь потеряна ({e}). Жду плату и переподключусь сама.")
+            } else {
+                format!("Связь потеряна: {e}")
+            },
+        );
+    }
+
+    fn try_reconnect(&mut self) {
+        let Some((addr, virt, role)) = self.want.clone() else { return };
+        if virt && self.vb.is_none() {
+            self.want = None;
+            return self.edit(|st| st.reconnect = None);
+        }
+        if self.connect_ex(&addr, virt, role, true) {
+            return;
+        }
+        self.rc_attempts += 1;
+        let back = Duration::from_millis((400u64 << self.rc_attempts.min(4)).min(5000));
+        self.rc_next = Instant::now() + back;
+        let n = self.rc_attempts;
+        self.edit(|st| {
+            st.reconnect = Some(Reconnect {
+                addr: addr.clone(),
+                attempts: n,
+                last_err: st.status_err.clone().unwrap_or_default(),
+            });
+        });
+    }
+
+    /// Параллельно стучимся по адресам всех ролей и берём первый ответивший с GetBlockStatus.
+    fn discover(&mut self, addrs: Vec<(Role, String)>) {
+        self.busy(Some("поиск платы по адресам БУ / БЗ / UNDEFINED…"));
+        let (tx, rx) = channel();
+        let timeout = self.timeout.min(Duration::from_millis(900));
+        for (role, addr) in addrs.clone() {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let ok = Client::connect(&addr, timeout).map(|mut c| {
+                    let ex = c.rpc(frame::TAG_GET_BLOCK_STATUS, &[]);
+                    client::decode_status(&ex).ok().and_then(|s| s.parameters.get("board_role").cloned())
+                });
+                let _ = tx.send((role, addr, ok));
+            });
+        }
+        drop(tx);
+        let mut found: Option<(Role, String)> = None;
+        let mut errs = vec![];
+        let deadline = Instant::now() + timeout * 3;
+        while let Ok((role, addr, res)) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            match res {
+                Ok(board_role) => {
+                    let r = board_role.as_deref().and_then(Role::from_key).unwrap_or(role);
+                    found = Some((r, addr));
+                    break;
+                }
+                Err(e) => errs.push(e),
+            }
+        }
+        self.busy(None);
+        match found {
+            Some((role, addr)) => {
+                self.toast(Tone::Info, format!("Плата найдена: {} на {addr}", role.name()));
+                self.connect(&addr, false, Some(role));
+            }
+            None => {
+                let hint = addrs.first().and_then(|(_, a)| net_hint(a));
+                self.edit(|st| st.net_hint = hint.clone());
+                self.toast(
+                    Tone::Err,
+                    format!(
+                        "Плата не ответила ни по одному адресу ({}). {}",
+                        addrs.iter().map(|(_, a)| a.as_str()).collect::<Vec<_>>().join(", "),
+                        hint.unwrap_or_else(|| "Проверьте кабель Ethernet и питание платы.".into())
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Тихий READ (без записи в журнал обмена) для наблюдения и регулировки.
+    fn read_quiet(&mut self, id: &str) -> Result<(pb::CommandResponse, f64), String> {
+        let bt = self.block_type();
+        let req =
+            pb::CommandRequest { block_type: bt, device_id: id.into(), command_code: pb::CMD_READ, payload: None };
+        let c = self.client.as_mut().ok_or("нет связи")?;
+        let ex = c.rpc(frame::TAG_SEND_COMMAND, &req.encode_to_vec());
+        let ok = ex.err.is_none();
+        self.edit(|st| st.link_q.note(ex.ms, ok));
+        if let Some(e) = ex.err.clone() {
+            self.lost(e.clone());
+            return Err(e);
+        }
+        client::decode_command(&ex).map(|r| (r, ex.ms))
+    }
+
+    fn watch_poll(&mut self) {
+        for id in self.watch.clone() {
+            if self.client.is_none() {
+                return;
+            }
+            let res = self.read_quiet(&id);
+            let t = self.now();
+            self.edit(|st| {
+                let Some(w) = st.watch.iter_mut().find(|w| w.id == id) else { return };
+                w.t = t;
+                apply_read(w, &res);
+            });
+        }
+    }
+
+    fn adjust(&mut self, device: &str, payload: pb::Payload, requested: String, value: Option<f64>) {
+        if self.client.is_none() {
+            return self.toast(Tone::Warn, "Нет связи с платой");
+        }
+        let before = self.read_quiet(device).ok();
+        let (bv, bt) = read_value(&before);
+        let req = pb::CommandRequest {
+            block_type: self.block_type(),
+            device_id: device.to_string(),
+            command_code: pb::CMD_WRITE,
+            payload: Some(payload),
+        };
+        let Some(ex) =
+            self.rpc(frame::TAG_SEND_COMMAND, &req.encode_to_vec(), &format!("WRITE {device} = {requested}"))
+        else {
+            return self.toast(Tone::Warn, "Нет связи с платой");
+        };
+        let (status, message) = match client::decode_command(&ex) {
+            Ok(r) => (r.status, r.message),
+            Err(e) => (0, e),
+        };
+        let after = if status == 1 { self.read_quiet(device).ok() } else { None };
+        let (av, at) = read_value(&after);
+        let rec = WriteRec {
+            t: self.now(),
+            device: device.to_string(),
+            before: bv,
+            before_text: bt,
+            requested: requested.clone(),
+            requested_v: value,
+            readback: av,
+            readback_text: at,
+            status,
+            message,
+            ms: ex.ms,
+        };
+        if let Some(ses) = &mut self.session {
+            ses.write(
+                device,
+                &rec.before_text,
+                &requested,
+                &rec.readback_text,
+                pb::status_name(status),
+                rec.ms,
+                &rec.message,
+            );
+        }
+        match rec.verified() {
+            Some(false) if status != 1 => {
+                self.toast(Tone::Err, format!("{device}: {} — {}", pb::status_name(status), rec.message))
+            }
+            Some(false) => {
+                self.toast(Tone::Warn, format!("{device}: задано {requested}, прочитано {}", rec.readback_text))
+            }
+            _ => {}
+        }
+        let t = rec.t;
+        self.edit(|st| {
+            if let (Some(w), Some(r)) = (st.watch.iter_mut().find(|w| w.id == device), after.as_ref()) {
+                w.t = t;
+                apply_read(w, &Ok(r.clone()));
+            }
+            if let Some(v) = rec.readback {
+                st.known.insert(rec.device.clone(), v);
+            }
+            st.writes.push_back(rec);
+            while st.writes.len() > 300 {
+                st.writes.pop_front();
+            }
+        });
     }
 
     /// Обмен с записью в журнал. `None` — нет соединения.
     fn rpc(&mut self, tag: u8, pb_req: &[u8], what: &str) -> Option<Exchange> {
         let c = self.client.as_mut()?;
         let ex = c.rpc(tag, pb_req);
+        let addr = c.addr.clone();
         let t = self.now();
         let (result, ok) = summarize(&ex);
+        if let Some(ses) = &mut self.session {
+            ses.txn(&addr, what, ex.ms, ok, &result, &ex.tx, &ex.rx);
+        }
+        let link_ok = ex.err.is_none() || self.expect_close;
         let txn = Txn {
             t,
             tag,
@@ -731,18 +1208,14 @@ impl Io {
             external: false,
         };
         self.edit(|st| {
+            st.link_q.note(ex.ms, link_ok);
             st.txns.push_back(txn);
             while st.txns.len() > 400 {
                 st.txns.pop_front();
             }
         });
-        if ex.err.is_some() {
-            self.client = None;
-            let e = ex.err.clone().unwrap_or_default();
-            self.edit(|st| {
-                st.link = None;
-                st.status_err = Some(e);
-            });
+        if let Some(e) = ex.err.clone() {
+            self.lost(e);
         }
         Some(ex)
     }
@@ -752,7 +1225,15 @@ impl Io {
             self.rpc(frame::TAG_GET_BLOCK_STATUS, &[], "GetBlockStatus")
         } else {
             // фоновый опрос в журнал не пишем
-            self.client.as_mut().map(|c| c.rpc(frame::TAG_GET_BLOCK_STATUS, &[]))
+            let ex = self.client.as_mut().map(|c| c.rpc(frame::TAG_GET_BLOCK_STATUS, &[]));
+            if let Some(ex) = &ex {
+                let ok = ex.err.is_none();
+                self.edit(|st| st.link_q.note(ex.ms, ok));
+                if let Some(e) = ex.err.clone() {
+                    self.lost(e);
+                }
+            }
+            ex
         }) else {
             return;
         };
@@ -763,24 +1244,35 @@ impl Io {
                 st.status_err = None;
                 st.status_t = t;
             }),
-            Err(e) => {
-                if ex.err.is_some() {
-                    self.client = None;
-                }
-                self.edit(|st| {
-                    st.status_err = Some(e);
-                    if ex.err.is_some() {
-                        st.link = None;
-                    }
-                });
-            }
+            Err(e) => self.edit(|st| st.status_err = Some(e)),
         }
     }
 
     fn devices(&mut self) {
         let Some(ex) = self.rpc(frame::TAG_GET_DEVICES, &[], "GetDevices") else { return };
         if let Ok(d) = client::decode_devices(&ex) {
-            self.edit(|st| st.devices = d.devices);
+            let adj: Vec<String> = d
+                .devices
+                .iter()
+                .map(|x| x.id.clone())
+                .filter(|id| matches!(catalog::kind_of(id), catalog::Kind::Db | catalog::Kind::OnOff))
+                .collect();
+            self.edit(|st| {
+                st.devices = d.devices;
+                st.known.clear();
+            });
+            // начальное состояние регуляторов, чтобы экран «Регулировка» показал, что стоит на плате
+            for id in adj {
+                if self.client.is_none() {
+                    break;
+                }
+                let (v, _) = read_value(&self.read_quiet(&id).ok());
+                if let Some(v) = v {
+                    self.edit(|st| {
+                        st.known.insert(id, v);
+                    });
+                }
+            }
         }
     }
 
@@ -981,7 +1473,9 @@ impl Io {
             _ => add(&mut out, "6", "GetDevices", "нет ответа".into(), Some(false)),
         }
         // Битый кадр: плата обязана закрыть соединение и принять новое (tcp_server.c).
+        self.expect_close = true;
         let bad = self.rpc(0x7F, &[], "проверка: кадр с неверным тегом");
+        self.expect_close = false;
         let closed = bad.is_some_and(|ex| ex.err.is_some());
         let reopened = Client::connect(&addr, self.timeout);
         let ok = closed && reopened.is_ok();
@@ -991,7 +1485,10 @@ impl Io {
             }
             self.client = Some(c);
             let a = addr.clone();
-            self.edit(|st| st.link = Some(a));
+            self.edit(|st| {
+                st.link = Some(a);
+                st.status_err = None;
+            });
         }
         add(
             &mut out,
@@ -1226,5 +1723,161 @@ fn summarize(ex: &Exchange) -> (String, bool) {
             Err(e) => (e, false),
         },
         _ => ("ответ на неизвестный тег".into(), false),
+    }
+}
+
+fn read_value(r: &Option<(pb::CommandResponse, f64)>) -> (Option<f64>, String) {
+    match r {
+        Some((resp, _)) if resp.status == 1 => match frame::decode_read_data(&resp.read_data) {
+            Some(d) => {
+                let v = frame::value_of(&d);
+                (v, v.map(fmt_value).unwrap_or_else(|| frame::hex(&d.body)))
+            }
+            None => (None, frame::hex(&resp.read_data)),
+        },
+        Some((resp, _)) => (None, pb::status_name(resp.status).to_string()),
+        None => (None, "—".into()),
+    }
+}
+
+/// Число без лишних нулей: 10, 10.25, 23.438.
+pub fn fmt_value(v: f64) -> String {
+    let s = format!("{v:.4}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" {
+        "0".into()
+    } else {
+        s.to_string()
+    }
+}
+
+fn apply_read(w: &mut WatchItem, res: &Result<(pb::CommandResponse, f64), String>) {
+    match res {
+        Ok((r, ms)) => {
+            w.ms = *ms;
+            w.ok = r.status == 1;
+            if r.status != 1 {
+                w.text = format!("{} {}", pb::status_name(r.status), r.message);
+                return;
+            }
+            match frame::decode_read_data(&r.read_data) {
+                Some(d) => {
+                    w.crc_ok = d.crc_ok;
+                    w.value = frame::value_of(&d);
+                    w.text = match w.value {
+                        Some(v) => fmt_value(v),
+                        None if !d.meaning.is_empty() => d.meaning.clone(),
+                        None => frame::hex(&d.body),
+                    };
+                    if let Some(v) = w.value {
+                        w.hist.push_back((w.t, v));
+                        while w.hist.len() > 900 {
+                            w.hist.pop_front();
+                        }
+                    }
+                }
+                None => {
+                    w.value = None;
+                    w.text = frame::hex(&r.read_data);
+                }
+            }
+        }
+        Err(e) => {
+            w.ok = false;
+            w.text = e.clone();
+        }
+    }
+}
+
+/// Если компьютер не в подсети платы — сказать, что поправить. Маршрут смотрим через UDP
+/// «connect» (пакеты не уходят): ОС выбирает исходный адрес под нужный адрес назначения.
+fn net_hint(addr: &str) -> Option<String> {
+    let host = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr);
+    let target: std::net::Ipv4Addr = host.parse().ok()?;
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    let local = match sock.connect((target, 9)).and_then(|_| sock.local_addr()) {
+        Ok(std::net::SocketAddr::V4(a)) => *a.ip(),
+        _ => {
+            return Some(format!(
+                "Нет маршрута до {target}: задайте на сетевом адаптере компьютера 192.168.1.10 / 255.255.255.0."
+            ))
+        }
+    };
+    let t = target.octets();
+    let l = local.octets();
+    if l[..3] != t[..3] {
+        Some(format!(
+            "Компьютер выходит к {target} с адреса {local}, а не из подсети {}.{}.{}.0/24: задайте на адаптере, к которому подключена плата, 192.168.1.10 / 255.255.255.0.",
+            t[0], t[1], t[2]
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wait(w: &Worker, secs: f64, what: &str, f: impl Fn(&State) -> bool) -> State {
+        let t0 = Instant::now();
+        loop {
+            let s = w.st.lock().unwrap().clone();
+            if f(&s) {
+                return s;
+            }
+            assert!(t0.elapsed().as_secs_f64() < secs, "не дождались: {what}");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    /// Плата «перезагружается» посреди работы: студия сама подключается снова,
+    /// регулировка пишет, читает обратно и сверяет; наблюдение строит историю.
+    #[test]
+    fn real_board_flow_reconnect_adjust_watch() {
+        if !vboard::AVAILABLE {
+            return;
+        }
+        let _g = vboard::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let port = 51921;
+        let addr = format!("127.0.0.1:{port}");
+        let vb = VBoard::start(port, Pg14::Low).unwrap();
+        let w = Worker::spawn(egui::Context::default(), 800, 0);
+        w.send(Job::AutoReconnect(true));
+        w.send(Job::WatchMs(100));
+        w.send(Job::Connect(Role::Bu, addr.clone()));
+        let s = wait(&w, 5.0, "подключение", |s| s.link.is_some() && !s.devices.is_empty());
+        assert!(s.devices.iter().any(|d| d.id == "bu_attenuator_sd"));
+
+        w.send(Job::WatchSet(vec!["bu_attenuator_sd".into(), "bu_temperature_sensor_1".into()]));
+        w.send(Job::Adjust {
+            device: "bu_attenuator_sd".into(),
+            payload: catalog::payload_for("bu_attenuator_sd", 12.5).unwrap(),
+            requested: "12.5 дБ".into(),
+            value: Some(12.5),
+        });
+        let s = wait(&w, 5.0, "запись в журнале", |s| !s.writes.is_empty());
+        let r = &s.writes[0];
+        assert_eq!(r.status, 1, "{}", r.message);
+        assert_eq!(r.readback, Some(12.5));
+        assert_eq!(r.verified(), Some(true));
+        wait(&w, 5.0, "история наблюдения", |s| s.watch.iter().all(|x| x.hist.len() >= 3));
+
+        // «перезагрузка»: сервер пропал и вернулся на том же адресе
+        drop(vb);
+        std::thread::sleep(Duration::from_millis(400));
+        wait(&w, 5.0, "обрыв замечен", |s| s.link.is_none() && s.reconnect.is_some());
+        let _vb = VBoard::start(port, Pg14::Low).unwrap();
+        let s =
+            wait(&w, 10.0, "связь восстановлена", |s| s.link.is_some() && s.link_q.reconnects == 1);
+        assert_eq!(s.link.as_deref(), Some(addr.as_str()));
+        assert!(s.reconnect.is_none());
+    }
+
+    #[test]
+    fn values_print_short() {
+        assert_eq!(fmt_value(10.0), "10");
+        assert_eq!(fmt_value(10.25), "10.25");
+        assert_eq!(fmt_value(-0.0), "0");
     }
 }

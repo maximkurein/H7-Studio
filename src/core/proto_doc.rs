@@ -108,19 +108,11 @@ impl ProtoDoc {
             if let Ok(raw_proto) = std::fs::read_to_string(&p) {
                 let o = root.join(OPTIONS_REL);
                 let raw_options = std::fs::read_to_string(&o).unwrap_or_else(|_| EMBEDDED_OPTIONS.to_string());
-                return Self::parse(
-                    raw_proto,
-                    raw_options,
-                    SourceKind::LiveDisk(p.display().to_string()),
-                );
+                return Self::parse(raw_proto, raw_options, SourceKind::LiveDisk(p.display().to_string()));
             }
         }
         if !EMBEDDED_PROTO.trim().is_empty() {
-            return Self::parse(
-                EMBEDDED_PROTO.to_string(),
-                EMBEDDED_OPTIONS.to_string(),
-                SourceKind::Embedded,
-            );
+            return Self::parse(EMBEDDED_PROTO.to_string(), EMBEDDED_OPTIONS.to_string(), SourceKind::Embedded);
         }
         Self::parse(String::new(), String::new(), SourceKind::Missing)
     }
@@ -196,12 +188,7 @@ impl ProtoDoc {
 
             // Начало `service Name {`
             if let Some(name) = parse_block_head(code, "service") {
-                services.push(ServiceDef {
-                    name,
-                    comment: leading,
-                    line: line_no,
-                    rpcs: Vec::new(),
-                });
+                services.push(ServiceDef { name, comment: leading, line: line_no, rpcs: Vec::new() });
                 let si = services.len() - 1;
                 if !code.contains('}') {
                     stack.push(Scope::Service(si));
@@ -241,12 +228,7 @@ impl ProtoDoc {
                         }
                     }
                     _ => {
-                        enums.push(EnumDef {
-                            name,
-                            comment: leading,
-                            line: line_no,
-                            values: Vec::new(),
-                        });
+                        enums.push(EnumDef { name, comment: leading, line: line_no, values: Vec::new() });
                         let ei = enums.len() - 1;
                         if !code.contains('}') {
                             stack.push(Scope::EnumTop(ei));
@@ -267,10 +249,7 @@ impl ProtoDoc {
             }
 
             // Содержимое активного блока
-            let comment = inline_comment
-                .map(|c| c.trim().to_string())
-                .filter(|c| !c.is_empty())
-                .unwrap_or(leading);
+            let comment = inline_comment.map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).unwrap_or(leading);
 
             match stack.last().cloned() {
                 Some(Scope::EnumTop(ei)) => {
@@ -304,17 +283,7 @@ impl ProtoDoc {
             }
         }
 
-        ProtoDoc {
-            source,
-            raw_proto,
-            raw_options,
-            syntax,
-            package,
-            services,
-            messages,
-            enums,
-            options,
-        }
+        ProtoDoc { source, raw_proto, raw_options, syntax, package, services, messages, enums, options }
     }
 
     pub fn has_message(&self, name: &str) -> bool {
@@ -423,11 +392,7 @@ fn parse_options(raw: &str) -> Vec<OptionRule> {
         if rest.is_empty() {
             continue;
         }
-        out.push(OptionRule {
-            target: target.to_string(),
-            constraint: rest.join(" "),
-            line: i + 1,
-        });
+        out.push(OptionRule { target: target.to_string(), constraint: rest.join(" "), line: i + 1 });
     }
     out
 }
@@ -519,17 +484,7 @@ fn parse_field(code: &str, line: usize, oneof: Option<String>, comment: String) 
     let mut parts = lhs.split_whitespace();
     let ty = parts.next()?.to_string();
     let name = parts.next()?.to_string();
-    Some(FieldDef {
-        name,
-        ty,
-        tag,
-        repeated,
-        is_map: false,
-        oneof,
-        comment,
-        line,
-        nanopb_limits: Vec::new(),
-    })
+    Some(FieldDef { name, ty, tag, repeated, is_map: false, oneof, comment, line, nanopb_limits: Vec::new() })
 }
 
 fn parse_rpc(code: &str, line: usize, comment: String) -> Option<RpcDef> {
@@ -563,16 +518,7 @@ fn parse_rpc(code: &str, line: usize, comment: String) -> Option<RpcDef> {
         _ => None,
     };
 
-    Some(RpcDef {
-        name,
-        req,
-        req_stream,
-        resp,
-        resp_stream,
-        comment,
-        line,
-        tcp_tag,
-    })
+    Some(RpcDef { name, req, req_stream, resp, resp_stream, comment, line, tcp_tag })
 }
 
 #[cfg(test)]
@@ -584,11 +530,7 @@ mod tests {
         if EMBEDDED_PROTO.is_empty() {
             return;
         }
-        let doc = ProtoDoc::parse(
-            EMBEDDED_PROTO.to_string(),
-            EMBEDDED_OPTIONS.to_string(),
-            SourceKind::Embedded,
-        );
+        let doc = ProtoDoc::parse(EMBEDDED_PROTO.to_string(), EMBEDDED_OPTIONS.to_string(), SourceKind::Embedded);
         assert_eq!(doc.syntax, "proto3");
         assert_eq!(doc.package, "devicecontrol");
         assert!(doc.services.iter().any(|s| s.name == "DeviceControlService"));

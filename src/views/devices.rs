@@ -111,7 +111,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                             frame::parse_hex(&st.hex).ok().map(pb::Payload::Generic)
                         }
                     };
-                    let ok = payload.is_some();
+                    let ok = payload.is_some() && sh.write_allowed();
                     if ui.add_enabled(ok, egui::Button::new(RichText::new("WRITE").color(p.warn))).clicked() {
                         sh.job(Job::Command { device: id.clone(), cmd: pb::CMD_WRITE, payload });
                     }
@@ -121,6 +121,9 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                     Kind::OnOff => "generic_payload = [0|1]; светодиод — SetLedStatePayload. Подтвердить на выходе ключа.",
                     _ => "Байты как ждёт обработчик в прошивке (ЛЗП — 2 байта кода, МВОК — 1 байт, генератор СД — 4).",
                 });
+            }
+            if kind != Kind::Read && !sh.write_allowed() {
+                hint(ui, &p, "WRITE закрыт предохранителем: «🔓 запись закрыта» в верхней строке.");
             }
             ui.add_space(8.0);
             if let Some(r) = sh.st.last_cmd.as_ref().filter(|r| r.device == id) {

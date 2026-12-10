@@ -13,3 +13,4 @@ pub mod role;
 pub mod rtos;
 pub mod settings;
 pub mod swd;
+pub mod tune;

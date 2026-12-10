@@ -381,10 +381,7 @@ pub fn rebuild_live(fw_dir: &Path, pg14: Pg14) -> Result<ReloadInfo, String> {
     sources.push(hal_mock_c);
 
     let next_gen = LIVE_GEN.load(Ordering::Relaxed) + 1;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
+    let stamp = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let ext = if cfg!(windows) {
         "dll"
     } else if cfg!(target_os = "macos") {
@@ -413,12 +410,7 @@ pub fn rebuild_live(fw_dir: &Path, pg14: Pg14) -> Result<ReloadInfo, String> {
     }
 
     LIVE_GEN.store(next_gen, Ordering::Relaxed);
-    Ok(ReloadInfo {
-        gen: next_gen,
-        elapsed_ms: t0.elapsed().as_millis() as u64,
-        compiler,
-        built_mtime,
-    })
+    Ok(ReloadInfo { gen: next_gen, elapsed_ms: t0.elapsed().as_millis() as u64, compiler, built_mtime })
 }
 
 fn compile_shared_lib(
@@ -474,11 +466,7 @@ fn compile_shared_lib(
                 .output()
                 .map_err(|e| format!("cmd.exe: {e}"))?;
             if !out.status.success() {
-                let msg = format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                );
+                let msg = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
                 return Err(format!("Ошибка компиляции MSVC cl.exe:\n{}", msg.trim()));
             }
             return Ok("MSVC cl.exe".into());
@@ -498,10 +486,7 @@ fn compile_shared_lib(
                     .creation_flags(CREATE_NO_WINDOW);
                 let out = cmd.output().map_err(|e| format!("{cc}: {e}"))?;
                 if !out.status.success() {
-                    return Err(format!(
-                        "Ошибка компиляции {cc}:\n{}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    ));
+                    return Err(format!("Ошибка компиляции {cc}:\n{}", String::from_utf8_lossy(&out.stderr).trim()));
                 }
                 return Ok(cc.into());
             }
@@ -522,10 +507,7 @@ fn compile_shared_lib(
             .arg(out_lib);
         let out = cmd.output().map_err(|e| format!("cc: {e}"))?;
         if !out.status.success() {
-            return Err(format!(
-                "Ошибка компиляции cc:\n{}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
+            return Err(format!("Ошибка компиляции cc:\n{}", String::from_utf8_lossy(&out.stderr).trim()));
         }
         Ok("cc".into())
     }
@@ -536,13 +518,7 @@ fn compile_shared_lib(
 pub enum VEvent {
     Connected(String),
     Disconnected(String),
-    Frame {
-        peer: String,
-        tag: u8,
-        tx: Vec<u8>,
-        rx: Vec<u8>,
-        ms: f64,
-    },
+    Frame { peer: String, tag: u8, tx: Vec<u8>, rx: Vec<u8>, ms: f64 },
 }
 
 static STUDIO_PEER: Mutex<Option<SocketAddr>> = Mutex::new(None);
@@ -572,6 +548,10 @@ pub fn take_events() -> Vec<VEvent> {
 }
 
 /// Запущенная виртуальная плата: TCP-сервер и задача 10 мс.
+/// Прошивка в студии одна на процесс: тесты с виртуальной платой идут по очереди.
+#[cfg(test)]
+pub static TEST_LOCK: Mutex<()> = Mutex::new(());
+
 pub struct VBoard {
     stop: Arc<AtomicBool>,
     pub port: u16,
@@ -692,6 +672,7 @@ mod tests {
     /// Один тест на всё: код прошивки — глобальное состояние, параллельно гонять нельзя.
     #[test]
     fn firmware_over_tcp_all_roles() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let vb = VBoard::start(51900, Pg14::Low).unwrap();
         let mut c = Client::connect(&vb.addr(), Duration::from_secs(2)).unwrap();
         set_studio_peer(c.local_addr());

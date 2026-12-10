@@ -47,7 +47,14 @@ pub fn build_trace(t: &Txn) -> Vec<TraceStep> {
     // 1. Приём TCP-кадра и разбор заголовка
     let mut s1_details = vec![
         ("Источник".into(), if t.external { "Внешний клиент (ugctl-node / UGCTL)".into() } else { "H7 Studio".into() }),
-        ("Заголовок (5 Б)".into(), if t.tx.len() >= frame::HEADER { frame::hex(&t.tx[..frame::HEADER]) } else { "короткий кадр".into() }),
+        (
+            "Заголовок (5 Б)".into(),
+            if t.tx.len() >= frame::HEADER {
+                frame::hex(&t.tx[..frame::HEADER])
+            } else {
+                "короткий кадр".into()
+            },
+        ),
         ("RPC-тег".into(), format!("0x{:02x} ({})", t.tag, frame::tag_name(t.tag))),
         ("Длина protobuf".into(), format!("{} байт (всего кадр {} байт)", req_pb.len(), t.tx.len())),
     ];
@@ -76,8 +83,12 @@ pub fn build_trace(t: &Txn) -> Vec<TraceStep> {
                 Ok(req) => {
                     let payload_desc = match &req.payload {
                         Some(pb::Payload::SetLedState(p)) => format!("SetLedState (field 5): state = {}", p.state),
-                        Some(pb::Payload::SetAttenuator(p)) => format!("SetAttenuator (field 6): {:.2} дБ", p.attenuation_value_db),
-                        Some(pb::Payload::Generic(b)) => format!("generic_payload (field 100): {} Б [{}]", b.len(), frame::hex(b)),
+                        Some(pb::Payload::SetAttenuator(p)) => {
+                            format!("SetAttenuator (field 6): {:.2} дБ", p.attenuation_value_db)
+                        }
+                        Some(pb::Payload::Generic(b)) => {
+                            format!("generic_payload (field 100): {} Б [{}]", b.len(), frame::hex(b))
+                        }
                         None => "нет (пустой payload)".into(),
                     };
                     steps.push(TraceStep {
@@ -90,14 +101,28 @@ pub fn build_trace(t: &Txn) -> Vec<TraceStep> {
                             pb::block_name(req.block_type)
                         ),
                         details: vec![
-                            ("block_type (field 1)".into(), format!("{} ({})", req.block_type, pb::block_name(req.block_type))),
+                            (
+                                "block_type (field 1)".into(),
+                                format!("{} ({})", req.block_type, pb::block_name(req.block_type)),
+                            ),
                             ("device_id (field 2)".into(), req.device_id.clone()),
-                            ("command_code (field 3)".into(), format!("{} ({})", req.command_code, pb::cmd_name(req.command_code))),
+                            (
+                                "command_code (field 3)".into(),
+                                format!("{} ({})", req.command_code, pb::cmd_name(req.command_code)),
+                            ),
                             ("payload".into(), payload_desc),
                         ],
                         refs: vec![
-                            CodeRef::new("pb_decode_command_request", "app/proto/pb_wire.c", "pb_decode_command_request("),
-                            CodeRef::new("device_control.proto", "app/proto/device_control.proto", "message CommandRequest"),
+                            CodeRef::new(
+                                "pb_decode_command_request",
+                                "app/proto/pb_wire.c",
+                                "pb_decode_command_request(",
+                            ),
+                            CodeRef::new(
+                                "device_control.proto",
+                                "app/proto/device_control.proto",
+                                "message CommandRequest",
+                            ),
                         ],
                     });
 
@@ -130,9 +155,11 @@ pub fn build_trace(t: &Txn) -> Vec<TraceStep> {
                         title: "Ошибка декодирования Protobuf".into(),
                         summary: format!("pb_decode_command_request() вернул ошибку: {e}"),
                         details: vec![("Сырые байты".into(), frame::hex(req_pb))],
-                        refs: vec![
-                            CodeRef::new("pb_decode_command_request", "app/proto/pb_wire.c", "pb_decode_command_request("),
-                        ],
+                        refs: vec![CodeRef::new(
+                            "pb_decode_command_request",
+                            "app/proto/pb_wire.c",
+                            "pb_decode_command_request(",
+                        )],
                     });
                 }
             }
@@ -141,10 +168,16 @@ pub fn build_trace(t: &Txn) -> Vec<TraceStep> {
             let mut s5_details = Vec::new();
             let s5_summary = match pb::CommandResponse::decode(resp_pb) {
                 Ok(resp) => {
-                    s5_details.push(("status (field 1)".into(), format!("{} ({})", resp.status, pb::status_name(resp.status))));
+                    s5_details.push((
+                        "status (field 1)".into(),
+                        format!("{} ({})", resp.status, pb::status_name(resp.status)),
+                    ));
                     s5_details.push(("message (field 2)".into(), resp.message.clone()));
                     if !resp.read_data.is_empty() {
-                        s5_details.push(("read_data (field 3)".into(), format!("{} Б: {}", resp.read_data.len(), frame::hex(&resp.read_data))));
+                        s5_details.push((
+                            "read_data (field 3)".into(),
+                            format!("{} Б: {}", resp.read_data.len(), frame::hex(&resp.read_data)),
+                        ));
                         if let Some(rd) = frame::decode_read_data(&resp.read_data) {
                             s5_details.push((
                                 "Разбор read_data".into(),
@@ -188,7 +221,8 @@ pub fn build_trace(t: &Txn) -> Vec<TraceStep> {
             steps.push(TraceStep {
                 num: 2,
                 title: "Сборка статуса блока (GetBlockStatus)".into(),
-                summary: "ugctl_dispatch_block_status() заполняет роль PG14, версию прошивки и счётчики LinkStats.".into(),
+                summary: "ugctl_dispatch_block_status() заполняет роль PG14, версию прошивки и счётчики LinkStats."
+                    .into(),
                 details: match pb::GetBlockStatusResponse::decode(resp_pb) {
                     Ok(s) => {
                         let mut d = vec![
@@ -202,15 +236,29 @@ pub fn build_trace(t: &Txn) -> Vec<TraceStep> {
                             }
                         }
                         if let Some(l) = s.link_stats {
-                            d.push(("link_stats".into(), format!("ok={} crc_err={} frame_err={} src={}", l.frames_ok, l.crc_errors, l.frame_errors, l.source)));
+                            d.push((
+                                "link_stats".into(),
+                                format!(
+                                    "ok={} crc_err={} frame_err={} src={}",
+                                    l.frames_ok, l.crc_errors, l.frame_errors, l.source
+                                ),
+                            ));
                         }
                         d
                     }
                     Err(e) => vec![("Ошибка".into(), e.to_string())],
                 },
                 refs: vec![
-                    CodeRef::new("ugctl_dispatch_block_status", "app/dispatch/dispatch.c", "void ugctl_dispatch_block_status("),
-                    CodeRef::new("pb_encode_block_status_response", "app/proto/pb_wire.c", "pb_encode_block_status_response("),
+                    CodeRef::new(
+                        "ugctl_dispatch_block_status",
+                        "app/dispatch/dispatch.c",
+                        "void ugctl_dispatch_block_status(",
+                    ),
+                    CodeRef::new(
+                        "pb_encode_block_status_response",
+                        "app/proto/pb_wire.c",
+                        "pb_encode_block_status_response(",
+                    ),
                     CodeRef::new("board_role.c", "app/board/board_role.c", "board_role_detect("),
                 ],
             });
@@ -236,7 +284,9 @@ pub fn build_trace(t: &Txn) -> Vec<TraceStep> {
             steps.push(TraceStep {
                 num: 2,
                 title: "Неизвестный RPC-тег".into(),
-                summary: format!("ugctl_dispatch_rpc() вернул 0 байт — tcp_server.c фиксирует ошибку кадра и закрывает сокет."),
+                summary: format!(
+                    "ugctl_dispatch_rpc() вернул 0 байт — tcp_server.c фиксирует ошибку кадра и закрывает сокет."
+                ),
                 details: vec![("Тег".into(), format!("0x{:02x}", t.tag))],
                 refs: vec![
                     CodeRef::new("ugctl_dispatch_rpc", "app/dispatch/dispatch.c", "ugctl_dispatch_rpc("),
@@ -250,13 +300,13 @@ pub fn build_trace(t: &Txn) -> Vec<TraceStep> {
 }
 
 fn map_device_handler(id: &str, cmd: i32) -> (String, Vec<(String, String)>, Vec<CodeRef>) {
-    let mut details = vec![
-        ("Устройство".into(), id.to_string()),
-        ("Команда".into(), pb::cmd_name(cmd).to_string()),
-    ];
+    let mut details = vec![("Устройство".into(), id.to_string()), ("Команда".into(), pb::cmd_name(cmd).to_string())];
 
     if id.ends_with("_controller_firmware") {
-        details.push(("Формат ответа".into(), "[block_id][major][minor][patch][day][month][year][CRC16_LO][CRC16_HI]".into()));
+        details.push((
+            "Формат ответа".into(),
+            "[block_id][major][minor][patch][day][month][year][CRC16_LO][CRC16_HI]".into(),
+        ));
         return (
             "Общий обработчик версии прошивки: читает макросы из version.h (синхронизируется из version.json).".into(),
             details,
@@ -330,9 +380,14 @@ fn map_device_handler(id: &str, cmd: i32) -> (String, Vec<(String, String)>, Vec
             ],
         );
     }
-    if id == "system_controller" || id.contains("_block_attenuation") || id.contains("_block_delay") || id.contains("_block_speed_direction") {
+    if id == "system_controller"
+        || id.contains("_block_attenuation")
+        || id.contains("_block_delay")
+        || id.contains("_block_speed_direction")
+    {
         return (
-            "Движок процесса (START/STOP, INIT пределов и дискрета, скорость изменения; шаг 50 мс БУ / 10 мс БЗ).".into(),
+            "Движок процесса (START/STOP, INIT пределов и дискрета, скорость изменения; шаг 50 мс БУ / 10 мс БЗ)."
+                .into(),
             details,
             vec![
                 CodeRef::new("dispatch.c (process)", "app/dispatch/dispatch.c", "system_controller"),
@@ -344,12 +399,19 @@ fn map_device_handler(id: &str, cmd: i32) -> (String, Vec<(String, String)>, Vec
     // Роль БУ
     if id.starts_with("bu_") {
         if id == "bu_attenuator_output" {
-            details.push(("Нижняя шина".into(), "UART_B (USART2 PD5/PD6) → RS-232 5559ИН1Т → RUDAT-4000-120 (SCPI)".into()));
+            details.push((
+                "Нижняя шина".into(),
+                "UART_B (USART2 PD5/PD6) → RS-232 5559ИН1Т → RUDAT-4000-120 (SCPI)".into(),
+            ));
             return (
                 "Выходной аттенюатор RUDAT-4000-120 (0..120 дБ, шаг 0.25 дБ).".into(),
                 details,
                 vec![
-                    CodeRef::new("bu_devices.c (attenuator_output)", "app/role_bu/bu_devices.c", "bu_attenuator_output"),
+                    CodeRef::new(
+                        "bu_devices.c (attenuator_output)",
+                        "app/role_bu/bu_devices.c",
+                        "bu_attenuator_output",
+                    ),
                     CodeRef::new("rudat_uart.c", "app/drivers/rudat_uart.c", "rudat_"),
                 ],
             );
@@ -365,8 +427,15 @@ fn map_device_handler(id: &str, cmd: i32) -> (String, Vec<(String, String)>, Vec
                 ],
             );
         }
-        if id.starts_with("bu_attenuator_") || id.starts_with("bu_rfswitch_") || id.starts_with("bu_rf_amp_") || id == "bu_mkvc_a1" {
-            details.push(("Нижняя шина".into(), "16-бит шина PF0..PF15 (DIR PG15) + защёлки 1564ИР23 (стробы PG0..PG6)".into()));
+        if id.starts_with("bu_attenuator_")
+            || id.starts_with("bu_rfswitch_")
+            || id.starts_with("bu_rf_amp_")
+            || id == "bu_mkvc_a1"
+        {
+            details.push((
+                "Нижняя шина".into(),
+                "16-бит шина PF0..PF15 (DIR PG15) + защёлки 1564ИР23 (стробы PG0..PG6)".into(),
+            ));
             return (
                 "Управление трактом БУ через банки параллельных защёлок 1564ИР23.".into(),
                 details,
@@ -400,12 +469,19 @@ fn map_device_handler(id: &str, cmd: i32) -> (String, Vec<(String, String)>, Vec
             );
         }
         if id.starts_with("bu_voltage_indicator_") || id == "bu_sd_detector" {
-            details.push(("Нижняя шина".into(), "SPI1 (SPI_A PB3/PB4/PB5, CSTART PC0/PC2, EOC PC8/PC12) → АЦП 5115НВ015".into()));
+            details.push((
+                "Нижняя шина".into(),
+                "SPI1 (SPI_A PB3/PB4/PB5, CSTART PC0/PC2, EOC PC8/PC12) → АЦП 5115НВ015".into(),
+            ));
             return (
                 "Чтение канала 12-битного АЦП 5115НВ015 (DD22/DD23).".into(),
                 details,
                 vec![
-                    CodeRef::new("bu_devices.c", "app/role_bu/bu_devices.c", if id == "bu_sd_detector" { "bu_sd_detector" } else { "bu_voltage_indicator_" }),
+                    CodeRef::new(
+                        "bu_devices.c",
+                        "app/role_bu/bu_devices.c",
+                        if id == "bu_sd_detector" { "bu_sd_detector" } else { "bu_voltage_indicator_" },
+                    ),
                     CodeRef::new("adc_5115nv015.c", "app/drivers/adc_5115nv015.c", "adc5115_"),
                 ],
             );
@@ -423,7 +499,10 @@ fn map_device_handler(id: &str, cmd: i32) -> (String, Vec<(String, String)>, Vec
     // Роль БЗ
     if id.starts_with("bz_") {
         if id.starts_with("bz_pom_") || id.starts_with("bz_prom_") {
-            details.push(("Нижняя шина".into(), "UART_B (USART2 PD5/PD6 + DE PG10) → RS-485 DD28 5559ИН2Т → MP2320TX/RX".into()));
+            details.push((
+                "Нижняя шина".into(),
+                "UART_B (USART2 PD5/PD6 + DE PG10) → RS-485 DD28 5559ИН2Т → MP2320TX/RX".into(),
+            ));
             return (
                 "Обмен с оптическими модулями MP2320 по полудуплексному RS-485.".into(),
                 details,
@@ -445,7 +524,8 @@ fn map_device_handler(id: &str, cmd: i32) -> (String, Vec<(String, String)>, Vec
             );
         }
         if id == "bz_lzp" || id.starts_with("bz_mvok_") || id == "bz_attenuator_correcting" {
-            details.push(("Нижняя шина".into(), "16-бит шина PF0..PF15 + защёлки 1564ИР23 (PG0/PG1/PG8 LE_ЛМЗ)".into()));
+            details
+                .push(("Нижняя шина".into(), "16-бит шина PF0..PF15 + защёлки 1564ИР23 (PG0/PG1/PG8 LE_ЛМЗ)".into()));
             return (
                 "Управление ЛЗП PADL3-20 / МВОК / аттенюатором БЗ через параллельные защёлки.".into(),
                 details,

@@ -48,24 +48,12 @@ impl Canvas {
     }
 
     pub fn text(&self, x: f32, y: f32, align: Align2, s: impl ToString, size: f32, c: Color32) {
-        self.painter.text(
-            self.p(x, y),
-            align,
-            s.to_string(),
-            FontId::proportional(self.s(size).max(8.0)),
-            c,
-        );
+        self.painter.text(self.p(x, y), align, s.to_string(), FontId::proportional(self.s(size).max(8.0)), c);
     }
 
     #[allow(dead_code)]
     pub fn text_mono(&self, x: f32, y: f32, align: Align2, s: impl ToString, size: f32, c: Color32) {
-        self.painter.text(
-            self.p(x, y),
-            align,
-            s.to_string(),
-            FontId::monospace(self.s(size).max(8.0)),
-            c,
-        );
+        self.painter.text(self.p(x, y), align, s.to_string(), FontId::monospace(self.s(size).max(8.0)), c);
     }
 
     #[allow(dead_code)]
