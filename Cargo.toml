@@ -1,7 +1,7 @@
 [package]
 name = "h7-studio"
 description = "H7 Studio — отладочная студия общей платы контроллера БУ/БЗ (STM32H743ZIT6 / NUCLEO-H743ZI2): роль по PG14, устройства, обмен nanopb-TCP, виртуальная плата на коде прошивки, лог USART3, SWD"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 
