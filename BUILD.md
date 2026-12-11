@@ -103,9 +103,9 @@ powershell -ExecutionPolicy Bypass -File .\build_windows.ps1 -FwDir "C:\путь
 Скрипт прогоняет `cargo test --locked`, собирает `--release`, упаковывает portable `.zip`, формирует `target\icon.ico` из `assets/icon.png`, вызывает `ISCC.exe` по [`installer.iss`](installer.iss) и считает SHA-256:
 
 ```text
-release\v1.0.0\
-  H7-Studio-v1.0.0-windows-x64-setup.exe   установщик (в %LOCALAPPDATA%\Programs\H7 Studio, без прав администратора)
-  H7-Studio-v1.0.0-windows-x64.zip         та же программа без установки
+release\v1.0.1\
+  H7-Studio-v1.0.1-windows-x64-setup.exe   установщик (в %LOCALAPPDATA%\Programs\H7 Studio, без прав администратора)
+  H7-Studio-v1.0.1-windows-x64.zip         та же программа без установки
   checksum-windows.txt                     контрольные суммы SHA-256
 ```
 
@@ -155,9 +155,9 @@ H7_FW_DIR=~/Project/ProjectSTM/H743ZI2 python3 build_macos.py --universal
 Результат (вместо `arm64` будет `x64` или `universal`):
 
 ```text
-release/v1.0.0/
-  H7-Studio-v1.0.0-macos-arm64.dmg
-  H7-Studio-v1.0.0-macos-arm64.app.zip
+release/v1.0.1/
+  H7-Studio-v1.0.1-macos-arm64.dmg
+  H7-Studio-v1.0.1-macos-arm64.app.zip
   checksum.txt
 ```
 

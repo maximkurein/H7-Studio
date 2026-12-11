@@ -1,7 +1,7 @@
 [package]
 name = "h7-studio"
 description = "H7 Studio — отладочная студия общей платы контроллера БУ/БЗ (STM32H743ZIT6 / NUCLEO-H743ZI2): роль по PG14, устройства, обмен nanopb-TCP, виртуальная плата на коде прошивки, лог USART3, SWD"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 license = "MIT"
 
@@ -10,7 +10,7 @@ name = "h7-studio"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow", "persistence", "wayland", "x11"] }
+eframe = { version = "0.33", default-features = false, features = ["default_fonts", "persistence", "wayland", "x11"] }
 serialport = { version = "4.7", default-features = false }
 prost = "0.13"
 serde = { version = "1", features = ["derive"] }
@@ -21,6 +21,14 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "
 tokio-stream = { version = "0.1", features = ["net", "sync"] }
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.33", default-features = false, features = ["wgpu"] }
+wgpu = { version = "27", default-features = false, features = ["dx12"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(not(windows))'.dependencies]
+eframe = { version = "0.33", default-features = false, features = ["glow"] }
 
 [build-dependencies]
 cc = "1"

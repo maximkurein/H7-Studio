@@ -28,7 +28,33 @@ fn main() -> eframe::Result {
             .with_title("H7 Studio")
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([1100.0, 680.0]),
+        #[cfg(windows)]
+        wgpu_options: windows_graphics(),
         ..Default::default()
     };
-    eframe::run_native("H7 Studio", options, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
+    let result = eframe::run_native("H7 Studio", options, Box::new(|cc| Ok(Box::new(app::App::new(cc)))));
+    #[cfg(all(windows, not(debug_assertions)))]
+    if let Err(error) = &result {
+        show_startup_error(error);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn windows_graphics() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
+
+    let mut setup = WgpuSetupCreateNew::default();
+    setup.instance_descriptor.backends = wgpu::Backends::DX12;
+    WgpuConfiguration { wgpu_setup: WgpuSetup::CreateNew(setup), ..Default::default() }
+}
+
+#[cfg(all(windows, not(debug_assertions)))]
+fn show_startup_error(error: &eframe::Error) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
+    let title: Vec<_> = "H7 Studio\0".encode_utf16().collect();
+    let message: Vec<_> = format!("Не удалось запустить H7 Studio.\n\n{error}\0").encode_utf16().collect();
+    // Both UTF-16 strings remain valid and NUL-terminated for the duration of the call.
+    unsafe { MessageBoxW(std::ptr::null_mut(), message.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
 }
