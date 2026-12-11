@@ -2710,6 +2710,84 @@ mod tests {
         assert!(call(bu_port, "GetBlockStatus", vec![]).is_err());
     }
 
+    /// Обрыв и возврат: плата пропала — UGCTL сразу получает ошибку (не зависает),
+    /// студия переподключается сама, и мост снова отвечает; перезапуск моста — то же.
+    #[test]
+    fn ugctl_bridge_survives_board_and_bridge_restart() {
+        if !vboard::AVAILABLE {
+            return;
+        }
+        use prost::Message;
+        let _g = vboard::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let port = 51937;
+        let vb = VBoard::start(port, Pg14::Low).unwrap();
+        let w = Worker::spawn(egui::Context::default(), 800, 0);
+        w.send(Job::Connect(Role::Bu, format!("127.0.0.1:{port}")));
+        wait(&w, 5.0, "подключение", |s| s.link.is_some() && s.status.is_some());
+        let bu_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let bridge_on = || w.send(Job::Bridge(Some(("127.0.0.1".into(), vec![(Role::Bu, bu_port)]))));
+        bridge_on();
+        wait(&w, 5.0, "мост", |s| s.bridge.is_some());
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let read = || -> Result<i32, tonic::Status> {
+            rt.block_on(async {
+                let ch = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{bu_port}"))
+                    .unwrap()
+                    .connect_timeout(Duration::from_secs(2))
+                    .timeout(Duration::from_secs(3))
+                    .connect()
+                    .await
+                    .map_err(|e| tonic::Status::unavailable(e.to_string()))?;
+                let mut g = tonic::client::Grpc::new(ch);
+                g.ready().await.map_err(|e| tonic::Status::unavailable(e.to_string()))?;
+                let req = pb::CommandRequest {
+                    block_type: pb::BLOCK_BU,
+                    device_id: "bu_controller_firmware".into(),
+                    command_code: pb::CMD_READ,
+                    payload: None,
+                };
+                let path = format!("/{}/SendCommand", bridge::SERVICE).parse().unwrap();
+                let r =
+                    g.unary(tonic::Request::new(req.encode_to_vec()), path, crate::core::bridge::test_codec()).await?;
+                Ok(pb::CommandResponse::decode(r.into_inner().as_slice()).unwrap().status)
+            })
+        };
+        assert_eq!(read().unwrap(), 1);
+
+        // плата пропала: ответ приходит быстро и честно
+        drop(vb);
+        // её сокеты закрываются за один тайм-аут чтения (200 мс)
+        std::thread::sleep(Duration::from_millis(450));
+        let t = Instant::now();
+        let r = read();
+        assert!(t.elapsed() < Duration::from_secs(4), "мост завис на {:?}", t.elapsed());
+        assert!(r.is_err() || r.as_ref().is_ok_and(|s| *s != 1), "{r:?}");
+        wait(&w, 3.0, "студия заметила обрыв", |s| s.link.is_none());
+
+        // плата вернулась на тот же порт — студия переподключилась сама
+        let _vb = VBoard::start(port, Pg14::Low).unwrap();
+        wait(&w, 10.0, "переподключение", |s| s.link.is_some());
+        let mut ok = false;
+        for _ in 0..20 {
+            if read().is_ok_and(|s| s == 1) {
+                ok = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert!(ok, "мост не ожил после возврата платы");
+
+        // перезапуск моста: клиент UGCTL просто подключается снова
+        w.send(Job::Bridge(None));
+        wait(&w, 2.0, "мост остановлен", |s| s.bridge.is_none());
+        assert!(read().is_err());
+        bridge_on();
+        wait(&w, 5.0, "мост снова", |s| s.bridge.is_some());
+        assert_eq!(read().unwrap(), 1);
+        w.send(Job::Bridge(None));
+    }
+
     /// Сверка с виртуальной платой: одинаковый код прошивки — расхождений нет;
     /// разный read_data — расхождение, но аптайм не сверяется.
     #[test]
