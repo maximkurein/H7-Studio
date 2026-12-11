@@ -129,6 +129,7 @@ fn draw_flow(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     let p = sh.pal;
     let (cv, _) = Canvas::new(ui, [0.0, 0.0, 1000.0, 260.0], 290.0);
 
+    #[allow(clippy::type_complexity)]
     let nodes: &[(&str, &str, &str, f32, f32, f32, f32, &str, &str, &str)] = &[
         (
             "eth",

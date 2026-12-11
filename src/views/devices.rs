@@ -34,7 +34,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         "Список отдаёт сама плата (GetDevices). Сначала READ; WRITE — по одной подсистеме, с прибором на выходе.",
     );
     if !sh.connected() {
-        ui.label(RichText::new("Нет связи с платой — подключитесь на Обзоре.").color(p.warn));
+        ui.label(RichText::new("Нет связи с платой — подключитесь на экране «Связь».").color(p.warn));
         return;
     }
     ui.horizontal(|ui| {

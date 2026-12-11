@@ -90,7 +90,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     ui.columns(2, |c| {
         card(&mut c[0], &p, "Виртуальная плата", |ui| {
             let Some(s) = &sh.st.vsnap else {
-                ui.label(RichText::new("не запущена — Обзор → Виртуальная плата").color(p.muted));
+                ui.label(RichText::new("не запущена — Связь → Виртуальная плата").color(p.muted));
                 return;
             };
             ui.horizontal(|ui| {

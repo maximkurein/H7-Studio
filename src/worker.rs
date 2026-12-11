@@ -1353,7 +1353,7 @@ impl Io {
             st.bridge_peer = Some(peer.clone());
         });
         let answer = if self.client.is_none() || link.is_none() {
-            fail("H7 Studio не подключена к плате — подключитесь на Обзоре".into())
+            fail("H7 Studio не подключена к плате — подключитесь на экране «Связь»".into())
         } else if board_role.is_some_and(|r| r != role) {
             fail(format!(
                 "плата сейчас в роли {}, а запрос пришёл на порт {}",
@@ -1736,7 +1736,7 @@ impl Io {
         };
         let link = self.st.lock().unwrap_or_else(|e| e.into_inner()).link.clone();
         let Some(addr) = link else {
-            add(&mut out, "6", "есть соединение с платой", "нет — подключитесь на Обзоре".into(), Some(false));
+            add(&mut out, "6", "есть соединение с платой", "нет — подключитесь на экране «Связь»".into(), Some(false));
             return self.finish_checks(out);
         };
         add(&mut out, "6", "TCP-соединение", addr.clone(), Some(true));
@@ -2230,6 +2230,39 @@ fn net_hint(addr: &str) -> Option<String> {
     }
 }
 
+/// Устройства, значения которых меняются сами по себе: их ответы с виртуальной платой не сверяем
+/// (как предупреждает HW_MIGRATION.md узла).
+fn volatile(id: &str) -> bool {
+    [
+        "uptime",
+        "time_sync",
+        "temperature",
+        "voltage",
+        "event_log",
+        "block_state",
+        "sd_detector",
+        "_serial",
+        "_ram",
+        "_rom",
+        "firmware",
+    ]
+    .iter()
+    .any(|k| id.contains(k))
+}
+
+fn compare_responses(id: &str, cmd: i32, real: &pb::CommandResponse, virt: &pb::CommandResponse) -> Option<String> {
+    if real.status != virt.status {
+        return Some(format!("статус {} ≠ {}", pb::status_name(real.status), pb::status_name(virt.status)));
+    }
+    if cmd != pb::CMD_READ && cmd != pb::CMD_WRITE || volatile(id) {
+        return None;
+    }
+    if real.read_data != virt.read_data {
+        return Some(format!("read_data {} ≠ {}", frame::hex(&real.read_data), frame::hex(&virt.read_data)));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2514,37 +2547,4 @@ mod tests {
         assert_eq!(fmt_value(10.25), "10.25");
         assert_eq!(fmt_value(-0.0), "0");
     }
-}
-
-/// Устройства, значения которых меняются сами по себе: их ответы с виртуальной платой не сверяем
-/// (как предупреждает HW_MIGRATION.md узла).
-fn volatile(id: &str) -> bool {
-    [
-        "uptime",
-        "time_sync",
-        "temperature",
-        "voltage",
-        "event_log",
-        "block_state",
-        "sd_detector",
-        "_serial",
-        "_ram",
-        "_rom",
-        "firmware",
-    ]
-    .iter()
-    .any(|k| id.contains(k))
-}
-
-fn compare_responses(id: &str, cmd: i32, real: &pb::CommandResponse, virt: &pb::CommandResponse) -> Option<String> {
-    if real.status != virt.status {
-        return Some(format!("статус {} ≠ {}", pb::status_name(real.status), pb::status_name(virt.status)));
-    }
-    if cmd != pb::CMD_READ && cmd != pb::CMD_WRITE || volatile(id) {
-        return None;
-    }
-    if real.read_data != virt.read_data {
-        return Some(format!("read_data {} ≠ {}", frame::hex(&real.read_data), frame::hex(&virt.read_data)));
-    }
-    None
 }

@@ -526,6 +526,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::const_is_empty)]
     fn parse_embedded_proto_and_options() {
         if EMBEDDED_PROTO.is_empty() {
             return;

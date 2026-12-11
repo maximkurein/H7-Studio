@@ -1,6 +1,6 @@
 # Сборка H7 Studio
 
-Как собрать **H7 Studio** под **Windows** (`.exe` + установщик Inno Setup), **macOS** (`.app` + `.dmg`) и **Linux** (нативный бинарник). Это однопоточное нативное приложение на Rust и egui (`eframe 0.33`): отдельного сервера, Electron и Node.js нет.
+Как собрать **H7 Studio** под **Windows** (`.exe` + установщик Inno Setup), **macOS** (`.app` + `.dmg`) и **Linux** (нативный бинарник). Это нативное приложение на Rust и egui (`eframe 0.33`): Electron и Node.js нет. Мост для UGCTL (gRPC-сервер на tonic) работает внутри того же процесса.
 
 Все команды ниже выполняются из корня репозитория `H7-Studio`. Версия берётся из поля `version` в [`Cargo.toml`](Cargo.toml) и вшивается в бинарник через `CARGO_PKG_VERSION`. Для `eframe 0.33` нужен Rust **≥ 1.88** (проверено на Rust 1.96 + `stable-msvc`).
 
@@ -103,9 +103,9 @@ powershell -ExecutionPolicy Bypass -File .\build_windows.ps1 -FwDir "C:\путь
 Скрипт прогоняет `cargo test --locked`, собирает `--release`, упаковывает portable `.zip`, формирует `target\icon.ico` из `assets/icon.png`, вызывает `ISCC.exe` по [`installer.iss`](installer.iss) и считает SHA-256:
 
 ```text
-release\v0.1.0\
-  H7-Studio-v0.1.0-windows-x64-setup.exe   установщик (в %LOCALAPPDATA%\Programs\H7 Studio, без прав администратора)
-  H7-Studio-v0.1.0-windows-x64.zip         та же программа без установки
+release\v1.0.0\
+  H7-Studio-v1.0.0-windows-x64-setup.exe   установщик (в %LOCALAPPDATA%\Programs\H7 Studio, без прав администратора)
+  H7-Studio-v1.0.0-windows-x64.zip         та же программа без установки
   checksum-windows.txt                     контрольные суммы SHA-256
 ```
 
@@ -155,9 +155,9 @@ H7_FW_DIR=~/Project/ProjectSTM/H743ZI2 python3 build_macos.py --universal
 Результат (вместо `arm64` будет `x64` или `universal`):
 
 ```text
-release/v0.1.0/
-  H7-Studio-v0.1.0-macos-arm64.dmg
-  H7-Studio-v0.1.0-macos-arm64.app.zip
+release/v1.0.0/
+  H7-Studio-v1.0.0-macos-arm64.dmg
+  H7-Studio-v1.0.0-macos-arm64.app.zip
   checksum.txt
 ```
 
@@ -217,10 +217,11 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-- С найденной прошивкой (`H7_FW_DIR`) выполняются **12 тестов**, включая прогон реального кода прошивки по TCP во всех трёх ролях (`BU`, `BZ`, `UNDEFINED`).
-- Без прошивки (`no_vboard`) выполняются **11 тестов** (тест виртуальной платы пропускается).
+- С найденной прошивкой (`H7_FW_DIR`) выполняются **24 теста**, включая прогон реального кода прошивки по TCP во всех трёх ролях (`BU`, `BZ`, `UNDEFINED`) и мост UGCTL (gRPC → студия → виртуальная плата).
+- Без прошивки (`no_vboard`) тесты виртуальной платы пропускаются.
+- Тест моста занимает порты `50171`/`50172` на `127.0.0.1`; скриншот-режим (`APP_SHOTS`) поднимает мост на `50151`/`50152`, чтобы не мешать запущенному UGCTL Server Node.
 
-Автоматический проход всех экранов в тёмной и светлой темах (`NN_View_theme.bmp`):
+Автоматический проход всех экранов в тёмной и светлой темах (`NN_View_theme.bmp`, виртуальная плата и мост поднимаются сами). Картинки для README лежат в `docs/screens/` (PNG, ширина 1440):
 
 ```bash
 # macOS / Linux
@@ -239,7 +240,7 @@ $env:APP_SHOTS = "target\shots"; .\target\release\h7-studio.exe
    - `X11:25B` свободен → **БУ** `192.168.1.50:50051`
    - `X11:25B` на GND → **БЗ** `192.168.1.51:50052`
    - дребезг → **UNDEFINED** `192.168.1.59:50059`
-3. Настройте Ethernet на ПК вручную (`192.168.1.10 / 255.255.255.0`), в студии выберите роль и нажмите «Подключиться».
+3. Настройте Ethernet на ПК вручную (`192.168.1.10 / 255.255.255.0`), в студии на экране «Связь» нажмите «Найти плату».
 4. Лог USART3 (115200 8N1) — виртуальный COM-порт ST-Link (`COM*` на Windows, `/dev/cu.usbmodem*` на macOS, `/dev/ttyACM*` на Linux).
 5. **SWD:** студия сама запускает OpenOCD и общается с ним по TCL RPC на `:6667` (плюс открывает GDB `:3333` для IDE). Читаются `DBGMCU_IDCODE` (`0x5C001000`, `DEV_ID 0x450`), `RCC_RSR` (`0x580244D0`), `GPIOG_IDR` (`0x58021810`, бит 14 = PG14).
    - **Windows:** если установлен STM32CubeIDE (`C:\ST\...`), студия сама находит `st_scripts` и использует `interface/stlink-dap.cfg` + `dapdirect_swd`. Положите `openocd.exe` в `PATH` или укажите полный путь в «Настройках».

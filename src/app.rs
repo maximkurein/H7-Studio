@@ -369,7 +369,7 @@ impl App {
                     if let Some(rc) = sh.st.reconnect.as_ref().filter(|_| link.is_none()) {
                         ui.spinner();
                         if chip(ui, &p, "Плата", &format!("переподключение к {} · попытка {}", rc.addr, rc.attempts + 1), false)
-                            .on_hover_text(format!("Последняя ошибка: {}\nНажмите, чтобы открыть Обзор", rc.last_err))
+                            .on_hover_text(format!("Последняя ошибка: {}\nНажмите, чтобы открыть «Связь»", rc.last_err))
                             .clicked()
                         {
                             sh.act(Act::Go(View::Overview));
@@ -426,8 +426,8 @@ impl App {
                     };
                     if chip(ui, &p, "UGCTL", &bv, bok)
                         .on_hover_text(match &sh.st.bridge {
-                            Some(d) => format!("H7 Studio — сервер для UGCTL вместо узла: {d}. Запросов UGCTL: {}. Подробно — на Обзоре.", sh.st.bridge_n),
-                            None => "Мост для UGCTL выключен. Включить — на Обзоре.".into(),
+                            Some(d) => format!("H7 Studio — сервер для UGCTL вместо узла: {d}. Запросов UGCTL: {}. Подробно — на экране «Связь».", sh.st.bridge_n),
+                            None => "Мост для UGCTL выключен. Включить — на экране «Связь».".into(),
                         })
                         .clicked()
                     {

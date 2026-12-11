@@ -284,9 +284,8 @@ pub fn build_trace(t: &Txn) -> Vec<TraceStep> {
             steps.push(TraceStep {
                 num: 2,
                 title: "Неизвестный RPC-тег".into(),
-                summary: format!(
-                    "ugctl_dispatch_rpc() вернул 0 байт — tcp_server.c фиксирует ошибку кадра и закрывает сокет."
-                ),
+                summary: "ugctl_dispatch_rpc() вернул 0 байт — tcp_server.c фиксирует ошибку кадра и закрывает сокет."
+                    .into(),
                 details: vec![("Тег".into(), format!("0x{:02x}", t.tag))],
                 refs: vec![
                     CodeRef::new("ugctl_dispatch_rpc", "app/dispatch/dispatch.c", "ugctl_dispatch_rpc("),

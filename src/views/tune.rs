@@ -1014,7 +1014,7 @@ fn path_map(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                 let sel = st.sel_att.as_deref() == Some(id.as_str());
                 let c = if flashing(st, id) { p.warn } else { p.accent };
                 let r =
-                    tile(ui, &p, w, short(id), &val, cur.map(|v| (v / max as f64) as f32), c, sel || flashing(st, id))
+                    tile(ui, &p, w, &nice(id), &val, cur.map(|v| (v / max as f64) as f32), c, sel || flashing(st, id))
                         .on_hover_text(format!("{id}\n{what}\nмаксимум {} дБ", fmt_value(max as f64)));
                 if r.clicked() {
                     st.sel_att = Some(id.clone());

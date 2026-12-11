@@ -99,7 +99,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared) {
     ui.add_space(8.0);
     card(ui, &p, "Настоящая плата по SWD", |ui| {
         let Some(s) = &sh.st.swd else {
-            hint(ui, &p, "Подключите SWD (Обзор) — здесь появятся GPIOF/GPIOG без остановки ядра.");
+            hint(ui, &p, "Подключите SWD (SWD-отладка) — здесь появятся GPIOF/GPIOG без остановки ядра.");
             return;
         };
         egui::Grid::new("swdgpio").num_columns(3).spacing([14.0, 4.0]).show(ui, |ui| {

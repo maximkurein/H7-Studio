@@ -36,7 +36,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         let src = match (&sh.st.log_port, sh.st.vboard.is_some()) {
             (Some(lp), _) => format!("порт {lp}"),
             (None, true) => "виртуальная плата".into(),
-            _ => "нет источника — выберите порт на Обзоре".into(),
+            _ => "нет источника — выберите порт: Связь → Студия".into(),
         };
         ui.label(RichText::new(src).color(p.muted));
     });
