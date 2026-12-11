@@ -1,5 +1,5 @@
 //! 1) Виртуальная плата: собрать код прошивки `app/` (кроме порта STM32 HAL) вместе с
-//!    `vboard/hal_mock.c`. Папка прошивки: `H7_FW_DIR`, иначе `../H743ZI2` рядом со студией.
+//!    `vboard/hal_mock.c`. Папка прошивки: `H7_FW_DIR` или самая свежая найденная версия.
 //!    Нет прошивки — студия собирается без виртуальной платы (cfg `no_vboard`).
 //! 2) Windows: вшить иконку в exe.
 
@@ -7,20 +7,24 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[path = "src/core/firmware.rs"]
+mod firmware;
+
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(no_vboard)");
     println!("cargo:rerun-if-env-changed=H7_FW_DIR");
     println!("cargo:rerun-if-changed=vboard");
-    vboard();
-    embed_proto();
+    let fw = fw_dir();
+    vboard(fw.as_deref());
+    embed_proto(fw.as_deref());
     icon();
 }
 
-fn embed_proto() {
+fn embed_proto(fw: Option<&Path>) {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let mut proto = String::new();
     let mut opts = String::new();
-    if let Some(fw) = fw_dir() {
+    if let Some(fw) = fw {
         let p = fw.join("app").join("proto").join("device_control.proto");
         let o = fw.join("app").join("proto").join("device_control.options");
         if p.is_file() {
@@ -38,16 +42,17 @@ fn embed_proto() {
 
 fn fw_dir() -> Option<PathBuf> {
     if let Some(env_dir) = env::var_os("H7_FW_DIR").filter(|v| !v.is_empty()) {
-        let p = PathBuf::from(env_dir);
-        return p.join("app").join("app_main.c").is_file().then_some(p);
+        return firmware::Source::open(PathBuf::from(env_dir)).map(|s| s.path);
     }
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let candidates = [
-        manifest.join("..").join("H743ZI2"),
-        manifest.join("..").join("ProjectSTM32").join("STM32H743"),
-        manifest.join("..").join("ProjectSTM").join("H743ZI2"),
-    ];
-    candidates.into_iter().find(|c| c.join("app").join("app_main.c").is_file())
+    let sources = firmware::discover(vec![], [manifest]);
+    for source in &sources {
+        let header = source.path.join("app/common/version.h");
+        if header.is_file() {
+            println!("cargo:rerun-if-changed={}", header.display());
+        }
+    }
+    sources.into_iter().next().map(|s| s.path)
 }
 
 fn c_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -62,15 +67,16 @@ fn c_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn vboard() {
-    let Some(fw) = fw_dir() else {
-        println!("cargo:warning=прошивка H743ZI2 не найдена (H7_FW_DIR или ../H743ZI2): студия без виртуальной платы");
+fn vboard(fw: Option<&Path>) {
+    let Some(fw) = fw else {
+        println!("cargo:warning=прошивка H743ZI2 не найдена: студия собрана без встроенной виртуальной платы");
         println!("cargo:rustc-cfg=no_vboard");
         return;
     };
     let app = fw.join("app");
     println!("cargo:rerun-if-changed={}", app.display());
     println!("cargo:rustc-env=H7_FW_DIR={}", fw.display());
+    println!("cargo:rustc-env=H7_FW_MTIME={}", firmware::latest_app_mtime(fw).unwrap_or(0));
     let mut files = vec![];
     c_files(&app, &mut files);
     files.sort();

@@ -263,7 +263,11 @@ pub enum Job {
     /// Подключиться к настоящей плате по адресу роли.
     Connect(Role, String),
     /// Запустить виртуальную плату (если не запущена) и подключиться к ней.
-    ConnectVirtual(u16, Pg14),
+    ConnectVirtual {
+        port: u16,
+        pg14: Pg14,
+        fw_dir: String,
+    },
     Disconnect,
     VStop,
     /// Перезапуск виртуальной платы с другой перемычкой.
@@ -379,6 +383,7 @@ struct Io {
     t0: Instant,
     client: Option<Client>,
     vb: Option<VBoard>,
+    vboard_source: Option<(std::path::PathBuf, u64)>,
     log_sink: Arc<Mutex<Vec<String>>>,
     log_port: Option<LogPort>,
     ocd: Option<OpenOcd>,
@@ -419,6 +424,10 @@ impl Io {
             t0: Instant::now(),
             client: None,
             vb: None,
+            vboard_source: vboard::fw_dir().map(|dir| {
+                let mtime = option_env!("H7_FW_MTIME").and_then(|t| t.parse().ok()).unwrap_or(0);
+                (dir.into(), mtime)
+            }),
             log_sink: Arc::new(Mutex::new(vec![])),
             log_port: None,
             ocd: None,
@@ -468,6 +477,37 @@ impl Io {
     fn busy(&self, s: Option<&str>) {
         let s = s.map(str::to_string);
         self.edit(|st| st.busy = s);
+    }
+
+    fn reload_virtual(&mut self, path: &std::path::Path, pg14: Pg14) -> bool {
+        self.busy(Some("пересборка виртуальной платы…"));
+        let result = vboard::rebuild_live(path, pg14);
+        match &result {
+            Ok(info) => {
+                self.vboard_source = Some((path.to_path_buf(), info.built_mtime));
+                let msg = format!("Сборка #{} ({}, {:.2} с)", info.gen, info.compiler, info.elapsed_ms as f64 / 1000.0);
+                let t = self.now();
+                let lines = vboard::take_log();
+                let snap = vboard::snapshot();
+                self.edit(|st| {
+                    st.vboard_gen = info.gen;
+                    st.vboard_built_mtime = info.built_mtime;
+                    st.vboard_last_build = Some(msg.clone());
+                    st.vboard_build_err = None;
+                    st.vsnap = Some(snap);
+                    push_log(st, t, LogSrc::Virtual, vec![format!("=== LIVE RELOAD: {msg} — {} ===", path.display())]);
+                    push_log(st, t, LogSrc::Virtual, lines);
+                });
+                self.toast(Tone::Ok, format!("Виртуальная плата обновлена ({msg})"));
+            }
+            Err(err) => {
+                let short = err.lines().take(2).collect::<Vec<_>>().join(" · ");
+                self.edit(|st| st.vboard_build_err = Some(err.clone()));
+                self.toast(Tone::Err, format!("Ошибка пересборки: {short}"));
+            }
+        }
+        self.busy(None);
+        result.is_ok()
     }
 
     fn run(mut self, rx: Receiver<Job>) {
@@ -545,17 +585,27 @@ impl Io {
                 self.connect(&addr, false, Some(role));
                 self.busy(None);
             }
-            Job::ConnectVirtual(port, pg14) => {
+            Job::ConnectVirtual { port, pg14, fw_dir } => {
+                let active_pg14 = self.vb.as_ref().filter(|v| v.port == port).map_or(pg14, |v| v.pg14);
+                let manual = !fw_dir.trim().is_empty();
+                if let Some(path) = crate::core::editor::select_fw_dir(&fw_dir) {
+                    let mtime = crate::core::editor::latest_app_mtime(&path).unwrap_or(0);
+                    if self.vboard_source.as_ref().is_none_or(|(loaded, stamp)| *loaded != path || *stamp != mtime)
+                        && !self.reload_virtual(&path, active_pg14)
+                        && (manual || self.vboard_source.is_none())
+                    {
+                        return;
+                    }
+                } else if manual {
+                    return self.toast(Tone::Err, format!("В {} не найден app/app_main.c", fw_dir.trim()));
+                }
                 if self.vb.as_ref().is_none_or(|v| v.port != port) {
                     self.vb = None;
                     match VBoard::start(port, pg14) {
                         Ok(v) => {
                             let p = v.port;
                             self.vb = Some(v);
-                            let init_mtime = vboard::fw_dir()
-                                .map(std::path::Path::new)
-                                .and_then(crate::core::editor::latest_app_mtime)
-                                .unwrap_or(0);
+                            let init_mtime = self.vboard_source.as_ref().map_or(0, |(_, mtime)| *mtime);
                             self.edit(|st| {
                                 st.vboard = Some((p, pg14));
                                 if st.vboard_built_mtime == 0 {
@@ -615,44 +665,11 @@ impl Io {
                 self.toast(Tone::Info, format!("Виртуальная плата перезапущена: {}", pg14.label()));
             }
             Job::VRebuild(fw_dir, pg14) => {
-                self.busy(Some("пересборка виртуальной платы…"));
                 let active_pg14 = self.vb.as_ref().map(|v| v.pg14).unwrap_or(pg14);
-                match vboard::rebuild_live(&fw_dir, active_pg14) {
-                    Ok(info) => {
-                        let msg = format!(
-                            "Сборка #{} ({}, {:.2} с)",
-                            info.gen,
-                            info.compiler,
-                            info.elapsed_ms as f64 / 1000.0
-                        );
-                        let t = self.now();
-                        let lines = vboard::take_log();
-                        let snap = vboard::snapshot();
-                        self.edit(|st| {
-                            st.vboard_gen = info.gen;
-                            st.vboard_built_mtime = info.built_mtime;
-                            st.vboard_last_build = Some(msg.clone());
-                            st.vboard_build_err = None;
-                            st.vsnap = Some(snap);
-                            push_log(st, t, LogSrc::Virtual, vec![format!("=== LIVE RELOAD: {msg} ===")]);
-                            push_log(st, t, LogSrc::Virtual, lines);
-                        });
-                        if self.client.is_some() {
-                            self.status(true);
-                            self.devices();
-                        }
-                        self.toast(
-                            Tone::Ok,
-                            format!("Виртуальная плата обновлена ({msg}) — делайте новый запрос в UGCTL"),
-                        );
-                    }
-                    Err(err) => {
-                        let short = err.lines().take(2).collect::<Vec<_>>().join(" · ");
-                        self.edit(|st| st.vboard_build_err = Some(err));
-                        self.toast(Tone::Err, format!("Ошибка пересборки: {short}"));
-                    }
+                if self.reload_virtual(&fw_dir, active_pg14) && self.client.is_some() {
+                    self.status(true);
+                    self.devices();
                 }
-                self.busy(None);
             }
             Job::VTemp(c) => vboard::set_temp(c),
             Job::VStopSignal => {

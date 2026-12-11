@@ -106,7 +106,11 @@ impl Shared {
         self.st.link.is_some()
     }
     pub fn connect_virtual(&self) {
-        self.job(Job::ConnectVirtual(self.cfg.vboard_port, self.cfg.vboard_pg14));
+        self.job(Job::ConnectVirtual {
+            port: self.cfg.vboard_port,
+            pg14: self.cfg.vboard_pg14,
+            fw_dir: self.cfg.fw_dir.clone(),
+        });
     }
     pub fn connect_real(&self, r: Role) {
         self.job(Job::Connect(r, self.cfg.addr(r).to_string()));
@@ -179,7 +183,11 @@ impl App {
             worker.send(Job::Record(true));
         }
         if shots.is_some() && vboard::AVAILABLE {
-            worker.send(Job::ConnectVirtual(cfg.vboard_port, cfg.vboard_pg14));
+            worker.send(Job::ConnectVirtual {
+                port: cfg.vboard_port,
+                pg14: cfg.vboard_pg14,
+                fw_dir: cfg.fw_dir.clone(),
+            });
             worker.send(Job::Command {
                 device: "bu_rfswitch_s1".into(),
                 cmd: 2,
@@ -503,7 +511,7 @@ impl App {
                     ui.label(RichText::new("Developer Kurein MN").small().color(p.muted));
                     ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).small().color(p.muted));
                     if !vboard::AVAILABLE {
-                        ui.label(RichText::new("собрано без виртуальной платы").small().color(p.warn));
+                        ui.label(RichText::new("без встроенной прошивки").small().color(p.muted));
                     }
                 });
             });

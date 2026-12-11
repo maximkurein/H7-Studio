@@ -1,55 +1,41 @@
 //! Поиск папки прошивки, номеров строк в C-исходниках и запуск редактора Zed.
 
 use crate::core::config::Config;
+use crate::core::firmware::{self, Source};
 use crate::core::vboard;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::UNIX_EPOCH;
+
+pub use firmware::latest_app_mtime;
+
+pub fn firmware_sources() -> Vec<Source> {
+    let paths = std::env::var_os("H7_FW_DIR")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .into_iter()
+        .chain(vboard::fw_dir().map(PathBuf::from))
+        .collect();
+    let anchors = std::env::current_dir()
+        .ok()
+        .into_iter()
+        .chain(std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)));
+    firmware::discover(paths, anchors)
+}
 
 /// Найти корень репозитория прошивки STM32H743 (`app/app_main.c`).
 pub fn resolve_fw_dir(cfg: &Config) -> Option<PathBuf> {
-    if !cfg.fw_dir.trim().is_empty() {
-        let p = PathBuf::from(cfg.fw_dir.trim());
-        if p.join("app").join("app_main.c").is_file() {
-            return Some(p);
-        }
+    select_fw_dir(&cfg.fw_dir)
+}
+
+pub fn select_fw_dir(manual: &str) -> Option<PathBuf> {
+    let manual = manual.trim();
+    if manual.is_empty() {
+        firmware_sources().into_iter().next().map(|s| s.path)
+    } else {
+        let path = Path::new(manual);
+        let expanded = path.strip_prefix("~").ok().and_then(|rest| dirs::home_dir().map(|home| home.join(rest)));
+        Source::open(expanded.unwrap_or_else(|| path.to_path_buf())).map(|s| s.path)
     }
-    if let Ok(env_dir) = std::env::var("H7_FW_DIR") {
-        if !env_dir.trim().is_empty() {
-            let p = PathBuf::from(env_dir.trim());
-            if p.join("app").join("app_main.c").is_file() {
-                return Some(p);
-            }
-        }
-    }
-    if let Some(baked) = vboard::fw_dir() {
-        let p = PathBuf::from(baked);
-        if p.join("app").join("app_main.c").is_file() {
-            return Some(p);
-        }
-    }
-    let mut candidates = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("..").join("ProjectSTM32").join("STM32H743"));
-        candidates.push(cwd.join("..").join("H743ZI2"));
-        candidates.push(cwd.join("..").join("ProjectSTM").join("H743ZI2"));
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            for up in [dir, dir.parent().unwrap_or(dir), dir.parent().and_then(Path::parent).unwrap_or(dir)] {
-                candidates.push(up.join("..").join("ProjectSTM32").join("STM32H743"));
-                candidates.push(up.join("..").join("H743ZI2"));
-            }
-        }
-    }
-    if cfg!(windows) {
-        candidates.push(PathBuf::from(r"C:\Project\ProjectSTM32\STM32H743"));
-        candidates.push(PathBuf::from(r"C:\Project\H743ZI2"));
-    } else if let Some(home) = dirs::home_dir() {
-        candidates.push(home.join("Project").join("ProjectSTM").join("H743ZI2"));
-        candidates.push(home.join("Project").join("ProjectSTM32").join("STM32H743"));
-    }
-    candidates.into_iter().find(|c| c.join("app").join("app_main.c").is_file())
 }
 
 /// Найти номер первой строки (1-based), содержащей `needle` в файле `path`.
@@ -59,32 +45,6 @@ pub fn find_line(path: &Path, needle: &str) -> Option<usize> {
     }
     let text = std::fs::read_to_string(path).ok()?;
     text.lines().enumerate().find(|(_, l)| l.contains(needle)).map(|(i, _)| i + 1)
-}
-
-/// Максимальный mtime (в секундах Unix) среди всех `.c`/`.h` в `<fw_dir>/app`.
-pub fn latest_app_mtime(fw_dir: &Path) -> Option<u64> {
-    let mut latest = 0u64;
-    fn walk(dir: &Path, latest: &mut u64) {
-        let Ok(rd) = std::fs::read_dir(dir) else { return };
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                walk(&p, latest);
-            } else if p.extension().and_then(|s| s.to_str()).is_some_and(|e| matches!(e, "c" | "h")) {
-                if let Ok(m) = entry.metadata().and_then(|m| m.modified()) {
-                    if let Ok(d) = m.duration_since(UNIX_EPOCH) {
-                        *latest = (*latest).max(d.as_secs());
-                    }
-                }
-            }
-        }
-    }
-    let app = fw_dir.join("app");
-    if !app.is_dir() {
-        return None;
-    }
-    walk(&app, &mut latest);
-    (latest > 0).then_some(latest)
 }
 
 fn find_zed(custom: &str) -> Option<PathBuf> {

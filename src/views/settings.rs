@@ -110,21 +110,43 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     ui.add_space(8.0);
     card(ui, &p, "Код прошивки и редактор Zed", |ui| {
         egui::Grid::new("s3").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
-            ui.label("Папка прошивки (пусто = авто)");
+            ui.label("Папка прошивки");
             ui.add(
-                egui::TextEdit::singleline(&mut d.fw_dir)
-                    .desired_width(520.0)
-                    .hint_text(r"C:\Project\ProjectSTM32\STM32H743"),
+                egui::TextEdit::singleline(&mut d.fw_dir).desired_width(520.0).hint_text("Авто — самая свежая версия"),
             );
             ui.end_row();
             ui.label("Редактор Zed (пусто = автопоиск)");
             ui.add(egui::TextEdit::singleline(&mut d.zed_exe).desired_width(520.0).hint_text("zed / путь к zed.exe"));
             ui.end_row();
         });
-        if let Some(found) = crate::core::editor::resolve_fw_dir(d) {
-            hint(ui, &p, &format!("Найдена прошивка: {}", found.display()));
+        let auto = d.fw_dir.trim().is_empty();
+        egui::ComboBox::from_id_salt("firmware-source")
+            .selected_text(if auto {
+                "Авто — самая свежая версия"
+            } else {
+                "Выбрать найденную папку"
+            })
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(auto, "Авто — самая свежая версия").clicked() {
+                    d.fw_dir.clear();
+                }
+                for source in crate::core::editor::firmware_sources() {
+                    let path = source.path.to_string_lossy();
+                    if ui.selectable_label(d.fw_dir == path, firmware_label(&source)).clicked() {
+                        d.fw_dir = path.into_owned();
+                    }
+                }
+            });
+        if let Some(found) = crate::core::editor::resolve_fw_dir(d).and_then(crate::core::firmware::Source::open) {
+            hint(
+                ui,
+                &p,
+                &format!("Выбрана прошивка {}. Применится при запуске или пересборке платы.", firmware_label(&found)),
+            );
+        } else if auto {
+            hint(ui, &p, "Исходники не найдены. Если в студию встроена прошивка, загрузится она.");
         } else {
-            hint(ui, &p, "Папка прошивки не найдена автоматически — укажите путь к STM32H743.");
+            ui.label(RichText::new("В указанной папке нет app/app_main.c.").small().color(p.warn));
         }
     });
     ui.add_space(8.0);
@@ -142,5 +164,12 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     });
     if reset {
         st.draft = None;
+    }
+}
+
+fn firmware_label(source: &crate::core::firmware::Source) -> String {
+    match source.version {
+        Some([major, minor, patch]) => format!("{major}.{minor}.{patch} · {}", source.path.display()),
+        None => source.path.display().to_string(),
     }
 }

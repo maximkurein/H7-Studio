@@ -31,20 +31,17 @@
 
 `build.rs` при сборке компилирует настоящий C-код `app/` из репозитория прошивки поверх mock-HAL (`vboard/hal_mock.c`) и встраивает виртуальную плату прямо в бинарник студии.
 
-Поиск папки с `app/app_main.c` выполняется в таком порядке:
+Студия ищет папки `H743ZI2` и `STM32H743` с `app/app_main.c` рядом с проектом или приложением, а также в `ProjectSTM` и `ProjectSTM32` внутри `C:\Project` на Windows и `~/Project` на macOS. Автовыбор сравнивает номера из `app/common/version.h` численно. При равных версиях приоритет у более свежего файла версии.
 
-1. Переменная окружения **`H7_FW_DIR`** (если задана и не пуста).
-2. `../H743ZI2`
-3. `../ProjectSTM32/STM32H743`
-4. `../ProjectSTM/H743ZI2`
+В «Настройки» → «Папка прошивки» можно оставить «Авто», выбрать найденную папку из списка или ввести путь. При запуске виртуальной платы студия пересобирает её, если выбранные исходники отличаются от загруженных. Кнопка «Пересобрать виртуальную плату» применяет выбор к уже запущенной плате. Для пересборки нужен C-компилятор на компьютере.
 
-Если прошивка не найдена, `build.rs` выведет предупреждение и соберёт студию с `cfg(no_vboard)` — только для работы с живой платой, без виртуальной платы.
+`H7_FW_DIR` принудительно указывает папку при сборке студии. Запущенная студия включает этот путь в автоматический поиск. Если при сборке исходников нет, `build.rs` собирает студию с `cfg(no_vboard)`. Виртуальную плату можно собрать из найденных исходников при запуске.
 
 Явное указание пути к прошивке:
 
 - **Windows (PowerShell):**
   ```powershell
-  $env:H7_FW_DIR = "C:\Project\ProjectSTM32\STM32H743"
+  $env:H7_FW_DIR = "C:\Project\ProjectSTM32\H743ZI2"
   cargo build --release
   ```
 - **macOS / Linux:**
@@ -103,9 +100,9 @@ powershell -ExecutionPolicy Bypass -File .\build_windows.ps1 -FwDir "C:\путь
 Скрипт прогоняет `cargo test --locked`, собирает `--release`, упаковывает portable `.zip`, формирует `target\icon.ico` из `assets/icon.png`, вызывает `ISCC.exe` по [`installer.iss`](installer.iss) и считает SHA-256:
 
 ```text
-release\v1.0.2\
-  H7-Studio-v1.0.2-windows-x64-setup.exe   установщик (в %LOCALAPPDATA%\Programs\H7 Studio, без прав администратора)
-  H7-Studio-v1.0.2-windows-x64.zip         та же программа без установки
+release\v1.1.2\
+  H7-Studio-v1.1.2-windows-x64-setup.exe   установщик (в %LOCALAPPDATA%\Programs\H7 Studio, без прав администратора)
+  H7-Studio-v1.1.2-windows-x64.zip         та же программа без установки
   checksum-windows.txt                     контрольные суммы SHA-256
 ```
 
@@ -155,9 +152,9 @@ H7_FW_DIR=~/Project/ProjectSTM/H743ZI2 python3 build_macos.py --universal
 Результат (вместо `arm64` будет `x64` или `universal`):
 
 ```text
-release/v1.0.2/
-  H7-Studio-v1.0.2-macos-arm64.dmg
-  H7-Studio-v1.0.2-macos-arm64.app.zip
+release/v1.1.2/
+  H7-Studio-v1.1.2-macos-arm64.dmg
+  H7-Studio-v1.1.2-macos-arm64.app.zip
   checksum.txt
 ```
 
@@ -259,7 +256,7 @@ $env:APP_SHOTS = "target\shots"; .\target\release\h7-studio.exe
 
 ## Проблемы и решения
 
-- **«студия собрана без виртуальной платы»** — `build.rs` не нашёл `app/app_main.c`. Задайте `H7_FW_DIR` на корень репозитория прошивки (`H743ZI2` / `STM32H743`) и пересоберите проект.
+- **«укажите папку прошивки в настройках»** — студия не нашла `app/app_main.c`. Укажите корень `H743ZI2` или `STM32H743` в настройках. Чтобы встроить прошивку в установщик, задайте `H7_FW_DIR` при сборке.
 - **Windows: `link.exe not found` или ошибки компиляции C** — установите Visual Studio Build Tools с компонентом «Разработка классических приложений на C++» или запускайте сборку из *Developer PowerShell for VS*.
 - **Windows: `нужен Inno Setup 6 (ISCC.exe)`** — установите [Inno Setup 6](https://jrsoftware.org/isdl.php); скрипт ищет `ISCC.exe` в `Program Files (x86)` и `Program Files`.
 - **macOS: `нужен rsvg-convert`** — `brew install librsvg`.

@@ -371,7 +371,7 @@ pub fn rebuild_live(fw_dir: &Path, pg14: Pg14) -> Result<ReloadInfo, String> {
         return Err("В папке app/ не найдено .c файлов".into());
     }
 
-    let stage = std::env::temp_dir().join("h7-studio-vboard-live");
+    let stage = std::env::temp_dir().join(format!("h7-studio-vboard-live-{}", std::process::id()));
     let obj_dir = stage.join("obj");
     std::fs::create_dir_all(&obj_dir).map_err(|e| format!("mkdir {}: {e}", obj_dir.display()))?;
     let vboard_h = stage.join("vboard.h");
@@ -391,11 +391,11 @@ pub fn rebuild_live(fw_dir: &Path, pg14: Pg14) -> Result<ReloadInfo, String> {
     };
     let out_lib = stage.join(format!("h7vboard_live_{next_gen}_{stamp}.{ext}"));
 
+    let built_mtime = crate::core::editor::latest_app_mtime(fw_dir).unwrap_or(0);
     let compiler = compile_shared_lib(&app_dir, &stage, &obj_dir, &sources, &out_lib)?;
 
     let dyn_lib = DynLib::load(&out_lib)?;
     let new_api = Api::from_lib(dyn_lib)?;
-    let built_mtime = crate::core::editor::latest_app_mtime(fw_dir).unwrap_or(0);
 
     {
         let mut g = CORE.lock().unwrap_or_else(|e| e.into_inner());
@@ -560,7 +560,7 @@ pub struct VBoard {
 
 impl VBoard {
     pub fn start(port: u16, pg14: Pg14) -> Result<VBoard, String> {
-        if !AVAILABLE {
+        if with_core(|_, _| ()).is_none() {
             return Err(
                 "студия собрана без исходников прошивки: виртуальной платы нет (см. BUILD.md, H7_FW_DIR)".into()
             );

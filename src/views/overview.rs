@@ -42,7 +42,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             {
                 sh.discover();
             }
-            if vboard::AVAILABLE
+            if (vboard::AVAILABLE || editor::resolve_fw_dir(&sh.cfg).is_some())
                 && !sh.st.link_virtual
                 && ui
                     .button("▶ Виртуальная плата")
@@ -523,8 +523,8 @@ fn studio_panel(ui: &mut egui::Ui, sh: &Shared) {
     let fw_dir = editor::resolve_fw_dir(&sh.cfg);
     ui.columns(2, |c| {
         card(&mut c[0], &p, "Виртуальная плата", |ui| {
-            if !vboard::AVAILABLE {
-                ui.label(RichText::new("Студия собрана без исходников прошивки (H7_FW_DIR).").color(p.warn));
+            if !vboard::AVAILABLE && fw_dir.is_none() && sh.st.vboard.is_none() {
+                ui.label(RichText::new("Укажите папку прошивки в настройках.").color(p.warn));
                 return;
             }
             ui.horizontal(|ui| {

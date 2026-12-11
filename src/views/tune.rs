@@ -147,7 +147,9 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                 if primary(ui, &p, "Найти плату").clicked() {
                     sh.discover();
                 }
-                if crate::core::vboard::AVAILABLE && ui.button("Виртуальная плата").clicked() {
+                if (crate::core::vboard::AVAILABLE || crate::core::editor::resolve_fw_dir(&sh.cfg).is_some())
+                    && ui.button("Виртуальная плата").clicked()
+                {
                     sh.connect_virtual();
                 }
             });

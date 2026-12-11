@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod client;
 pub mod config;
 pub mod editor;
+pub mod firmware;
 pub mod frame;
 pub mod h743;
 pub mod node;
