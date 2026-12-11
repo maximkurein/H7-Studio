@@ -240,7 +240,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared) {
                 });
             }
         });
-        node_card(&mut c[1], sh);
+        bridge_card(&mut c[1], sh);
         c[1].add_space(8.0);
         card(&mut c[1], &p, "С чего начать", |ui| {
             let steps = [
@@ -261,69 +261,89 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared) {
     });
 }
 
-/// UGCTL Server Node: кто держит плату, запуск / остановка блоков узла, журнал команд UGCTL.
-fn node_card(ui: &mut egui::Ui, sh: &Shared) {
+/// Мост для UGCTL: студия вместо UGCTL Server Node в режиме регулировки.
+fn bridge_card(ui: &mut egui::Ui, sh: &Shared) {
     let p = sh.pal;
-    card(ui, &p, "UGCTL Server Node", |ui| {
-        if sh.cfg.node_addr.is_empty() {
-            hint(ui, &p, "Опрос узла выключен (адрес пуст в Настройках).");
-            return;
-        }
-        let Some(blocks) = &sh.st.node else {
-            ui.label(RichText::new(format!("узел {} не отвечает", sh.cfg.node_addr)).color(p.muted));
-            if let Some(e) = &sh.st.node_err {
-                hint(ui, &p, e);
-            }
-            hint(ui, &p, "Если узел на другом ПК — укажите его адрес в Настройках (порт управления 50050).");
-            return;
-        };
+    card(ui, &p, "UGCTL через H7 Studio (без узла)", |ui| {
         para(
             ui,
             &p,
-            "Прошивка обслуживает одного TCP-клиента: если блок узла ходит на плату, студия к ней не подключится, и наоборот.",
+            "В регулировке студия сама отвечает UGCTL по gRPC на портах узла и передаёт команды в своё соединение с платой. В UGCTL ничего менять не нужно. Рабочий режим — как раньше: UGCTL → узел → плата.",
         );
-        egui::Grid::new("node").striped(true).num_columns(4).spacing([12.0, 4.0]).show(ui, |ui| {
-            for b in blocks {
-                ui.label(RichText::new(b.name_ru()).strong());
-                let c = match b.state.as_str() {
-                    "running" => p.ok,
-                    "error" => p.err,
-                    "starting" => p.warn,
-                    _ => p.muted,
-                };
-                badge(ui, &p, b.state_ru(), c);
-                let holds_ours = Role::ALL.iter().any(|r| *r != Role::Undefined && b.holds(sh.cfg.addr(*r)));
-                ui.label(RichText::new(&b.backend).small().color(if holds_ours { p.warn } else { p.fg2 }))
-                    .on_hover_text(if b.detail.is_empty() {
-                        format!("порт {}", b.port)
-                    } else {
-                        format!("{} · порт {}", b.detail, b.port)
-                    });
-                ui.horizontal(|ui| {
-                    if b.state == "running" {
-                        if ui.small_button("■").on_hover_text("остановить блок узла").clicked() {
-                            sh.job(Job::NodeCmd("stop", Some(b.block.clone())));
-                        }
-                        if ui.small_button("⟲").on_hover_text("перезапустить").clicked() {
-                            sh.job(Job::NodeCmd("restart", Some(b.block.clone())));
-                        }
-                    } else if ui.small_button("▶").on_hover_text("запустить блок узла").clicked() {
-                        sh.job(Job::NodeCmd("start", Some(b.block.clone())));
-                    }
-                });
-                ui.end_row();
-            }
-        });
+        let mut c = sh.cfg.clone();
+        let mut changed = false;
         ui.horizontal(|ui| {
-            let mut on = sh.st.node_log;
-            if ui
-                .checkbox(&mut on, "журнал узла в лог")
-                .on_hover_text("Команды, которые UGCTL шлёт через узел (блок, клиент, устройство, статус, время), — в «Лог» с меткой NODE")
-                .changed()
-            {
-                sh.job(Job::NodeLog(on));
+            changed |= ui.checkbox(&mut c.bridge_on, RichText::new("мост для UGCTL").strong()).changed();
+            match &sh.st.bridge {
+                Some(d) => {
+                    badge(ui, &p, "работает", p.ok);
+                    ui.label(RichText::new(d).monospace().small().color(p.fg2));
+                }
+                None if sh.st.bridge_err.is_some() => badge(ui, &p, "не запущен", p.err),
+                None => badge(ui, &p, "выключен", p.muted),
             }
-            ui.label(RichText::new(&sh.cfg.node_addr).monospace().small().color(p.muted));
         });
+        if let Some(e) = &sh.st.bridge_err {
+            ui.add(egui::Label::new(RichText::new(e).small().color(p.warn)).wrap());
+            if sh.st.bridge_node_busy
+                && ui
+                    .button(RichText::new("■ Остановить блоки UGCTL Server Node и включить мост").color(p.warn))
+                    .on_hover_text("Узел освободит порты 50051/50052 и плату. Запустить узел обратно — в его окне или `ugctl-node`.")
+                    .clicked()
+            {
+                let (ip, ports) = sh.cfg.bridge_spec();
+                sh.job(Job::BridgeTakeOver(ip, ports));
+            }
+        }
+        ui.horizontal(|ui| {
+            changed |= ui
+                .checkbox(&mut c.bridge_lan, "UGCTL на другом ПК (слушать все сети)")
+                .on_hover_text("0.0.0.0 вместо 127.0.0.1. Без TLS и пароля, как у узла: держите сеть закрытой.")
+                .changed();
+            changed |= ui
+                .checkbox(&mut c.bridge_read_only, "UGCTL только читает")
+                .on_hover_text("WRITE / INIT / PARAM от UGCTL отклоняются, READ проходит")
+                .changed();
+        });
+        if changed {
+            sh.act(Act::SaveCfg(Box::new(c)));
+        }
+        if sh.st.bridge.is_some() {
+            let target = match (&sh.st.link, sh.st.link_virtual) {
+                (Some(a), true) => format!("виртуальная плата {a}"),
+                (Some(a), false) => format!("плата {a}"),
+                (None, _) => "нет — подключитесь к плате выше, иначе UGCTL получит «нет связи»".into(),
+            };
+            egui::Grid::new("bridge").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
+                kv(ui, &p, "Куда идут команды", target);
+                kv(
+                    ui,
+                    &p,
+                    "Запись от UGCTL",
+                    if sh.st.bridge_writes {
+                        "разрешена"
+                    } else if sh.cfg.bridge_read_only {
+                        "закрыта: «только читает»"
+                    } else {
+                        "закрыта замком 🔒 — откройте в шапке"
+                    },
+                );
+                kv(
+                    ui,
+                    &p,
+                    "Запросов UGCTL",
+                    format!(
+                        "{}{}",
+                        sh.st.bridge_n,
+                        sh.st.bridge_peer.as_ref().map(|p| format!(" · последний от {p}")).unwrap_or_default()
+                    ),
+                );
+            });
+            hint(
+                ui,
+                &p,
+                "Каждая команда UGCTL видна в «Обмене» с меткой UGCTL; значения на «Регулировке» обновляются сами.",
+            );
+        }
     });
 }

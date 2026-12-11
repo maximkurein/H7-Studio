@@ -2,6 +2,7 @@
 //! трасса команд в исходниках и справочная модель STM32H743.
 
 pub mod blockinfo;
+pub mod bridge;
 pub mod catalog;
 pub mod client;
 pub mod config;

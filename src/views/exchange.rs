@@ -166,7 +166,11 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                 ui.label(RichText::new(crate::fmt::clock(t.t)).monospace().small());
                 ui.horizontal(|ui| {
                     if t.external {
-                        badge(ui, &p, "EXT", p.clk);
+                        if t.what.starts_with("UGCTL") {
+                            badge(ui, &p, "UGCTL", p.accent);
+                        } else {
+                            badge(ui, &p, "EXT", p.clk);
+                        }
                     }
                     if let Some(d) = &t.diff {
                         ui.label(RichText::new("≠ вирт.").small().color(p.err)).on_hover_text(d);
@@ -222,7 +226,9 @@ fn show_trace_panel(ui: &mut egui::Ui, sh: &Shared, t: &crate::worker::Txn, fw_d
     let steps = trace::build_trace(t);
     card(ui, &p, &format!("Подробный разбор: 0x{:02x} {} ({:.1} мс)", t.tag, t.what, t.ms), |ui| {
         ui.horizontal_wrapped(|ui| {
-            if t.external {
+            if t.external && t.what.starts_with("UGCTL") {
+                badge(ui, &p, "Запрос UGCTL через мост H7 Studio", p.accent);
+            } else if t.external {
                 badge(ui, &p, "Внешний запрос (ugctl-node / UGCTL)", p.clk);
             } else {
                 badge(ui, &p, "Запрос H7 Studio", p.muted);

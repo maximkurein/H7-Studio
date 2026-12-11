@@ -44,6 +44,24 @@ pub struct Config {
     pub node_token: String,
     /// Сверять ответы настоящей платы с виртуальной (тот же код прошивки), как `--compare` у узла.
     pub compare_virtual: bool,
+    /// Мост для UGCTL: студия — gRPC-сервер вместо UGCTL Server Node (режим регулировки).
+    pub bridge_on: bool,
+    /// Слушать все сети (0.0.0.0) — UGCTL на другом ПК; иначе только 127.0.0.1.
+    pub bridge_lan: bool,
+    /// UGCTL может только читать, даже если запись на плату открыта.
+    pub bridge_read_only: bool,
+    pub bridge_port_bu: u16,
+    pub bridge_port_bz: u16,
+}
+
+impl Config {
+    /// Адрес привязки и порты моста.
+    pub fn bridge_spec(&self) -> (String, Vec<(Role, u16)>) {
+        (
+            if self.bridge_lan { "0.0.0.0" } else { "127.0.0.1" }.to_string(),
+            vec![(Role::Bu, self.bridge_port_bu), (Role::Bz, self.bridge_port_bz)],
+        )
+    }
 }
 
 impl Default for Config {
@@ -71,6 +89,11 @@ impl Default for Config {
             node_addr: super::node::DEFAULT_ADDR.into(),
             node_token: String::new(),
             compare_virtual: false,
+            bridge_on: false,
+            bridge_lan: false,
+            bridge_read_only: false,
+            bridge_port_bu: super::bridge::DEFAULT_PORTS[0].1,
+            bridge_port_bz: super::bridge::DEFAULT_PORTS[1].1,
         }
     }
 }

@@ -1,10 +1,11 @@
 //! Поток ввода-вывода: TCP к плате, виртуальная плата, лог USART3, OpenOCD.
 //! UI ставит `Job` и читает копию `State`; сам UI никогда не ждёт сеть или порт.
 
+use crate::core::bridge::{self, Bridge};
 use crate::core::catalog::{self, reg, Role};
 use crate::core::client::{self, Client, Exchange};
 use crate::core::frame::{self, ReadData};
-use crate::core::node::{self, LogSub};
+use crate::core::node;
 use crate::core::openocd::{OcdConfig, OpenOcd};
 use crate::core::pb::{self, DeviceNode, GetBlockStatusResponse};
 use crate::core::serial::LogPort;
@@ -223,10 +224,14 @@ pub struct State {
     pub known: std::collections::HashMap<String, f64>,
     /// Последний ответ на команду по каждому устройству (для панелей «Процесс» и «Блок»).
     pub reads: std::collections::HashMap<String, CmdResult>,
-    /// UGCTL Server Node: блоки узла (если узел ответил) и ошибка опроса.
-    pub node: Option<Vec<node::BlockState>>,
-    pub node_err: Option<String>,
-    pub node_log: bool,
+    /// Мост для UGCTL: адреса, если запущен; ошибка запуска; сколько запросов UGCTL прошло.
+    pub bridge: Option<String>,
+    pub bridge_err: Option<String>,
+    /// Порт моста занят UGCTL Server Node (узел ответил на порту управления).
+    pub bridge_node_busy: bool,
+    pub bridge_n: u64,
+    pub bridge_peer: Option<String>,
+    pub bridge_writes: bool,
     /// Плату держит блок узла (код блока), студия к ней не достучалась.
     pub board_busy_node: Option<String>,
     pub compare: bool,
@@ -304,12 +309,16 @@ pub enum Job {
     ClearWrites,
     /// Писать сеанс в файлы.
     Record(bool),
-    /// Адрес и токен порта управления UGCTL Server Node (пусто — не опрашивать).
+    /// Адрес и токен порта управления UGCTL Server Node: узел спрашивается только при конфликте.
     NodeCfg(String, String),
-    /// Команда узлу: status / start / stop / restart, блок BU / BZ / BF или все.
-    NodeCmd(&'static str, Option<String>),
-    /// Подписаться на журнал команд узла (что UGCTL шлёт на плату через узел).
-    NodeLog(bool),
+    /// Мост для UGCTL: (IP привязки, порты по ролям); `None` — остановить.
+    Bridge(Option<(String, Vec<(Role, u16)>)>),
+    /// Остановить все блоки узла (он держит порты моста) и запустить мост.
+    BridgeTakeOver(String, Vec<(Role, u16)>),
+    /// Разрешена ли запись от UGCTL (замок студии и «UGCTL только читает»).
+    BridgeWrites(bool),
+    /// Запрос UGCTL, пришедший на мост.
+    BridgeCall(bridge::Call),
     /// Остановить блок узла, который держит плату, и подключиться к ней: (блок, роль, адрес платы).
     ReleaseFromNode(String, Role, String),
     /// Сверять ответы настоящей платы с виртуальной.
@@ -326,9 +335,10 @@ impl Worker {
         let (tx, rx) = channel();
         let st = Arc::new(Mutex::new(State::default()));
         let st2 = st.clone();
+        let me = tx.clone();
         std::thread::Builder::new()
             .name("worker".into())
-            .spawn(move || Io::new(ctx, st2, timeout_ms, poll_ms).run(rx))
+            .spawn(move || Io::new(ctx, st2, timeout_ms, poll_ms, me).run(rx))
             .expect("worker thread");
         Worker { tx, st }
     }
@@ -377,17 +387,17 @@ struct Io {
     expect_close: bool,
     node_addr: String,
     node_token: String,
-    node_sub: Option<LogSub>,
-    node_sink: Arc<Mutex<Vec<String>>>,
-    node_blocks: Arc<Mutex<Option<Vec<node::BlockState>>>>,
-    last_node: Instant,
+    bridge: Option<Bridge>,
+    bridge_writes: bool,
+    /// Свой отправитель заданий — для моста.
+    me: Sender<Job>,
     compare: bool,
     /// Роль, под которую перезапущена теневая виртуальная плата для сверки.
     shadow_role: Option<Role>,
 }
 
 impl Io {
-    fn new(ctx: egui::Context, st: Arc<Mutex<State>>, timeout_ms: u64, poll_ms: u64) -> Io {
+    fn new(ctx: egui::Context, st: Arc<Mutex<State>>, timeout_ms: u64, poll_ms: u64, me: Sender<Job>) -> Io {
         Io {
             ctx,
             st,
@@ -414,10 +424,9 @@ impl Io {
             expect_close: false,
             node_addr: String::new(),
             node_token: String::new(),
-            node_sub: None,
-            node_sink: Arc::new(Mutex::new(vec![])),
-            node_blocks: Arc::new(Mutex::new(None)),
-            last_node: Instant::now() - Duration::from_secs(60),
+            bridge: None,
+            bridge_writes: false,
+            me,
             compare: false,
             shadow_role: None,
         }
@@ -501,7 +510,6 @@ impl Io {
         if self.client.is_none() && self.auto_rc && self.want.is_some() && Instant::now() >= self.rc_next {
             self.try_reconnect();
         }
-        self.node_tick();
         if self.last_flush.elapsed() > Duration::from_secs(2) {
             self.last_flush = Instant::now();
             if let Some(ses) = &mut self.session {
@@ -932,50 +940,38 @@ impl Io {
             Job::NodeCfg(addr, token) => {
                 self.node_addr = addr;
                 self.node_token = token;
-                self.node_sub = None;
-                self.last_node = Instant::now() - Duration::from_secs(60);
+            }
+            Job::Bridge(None) => {
+                self.bridge = None;
                 self.edit(|st| {
-                    st.node = None;
-                    st.node_err = None;
-                    st.node_log = false;
+                    st.bridge = None;
+                    st.bridge_err = None;
+                    st.bridge_node_busy = false;
                 });
             }
-            Job::NodeCmd(cmd, block) => {
-                if self.node_addr.is_empty() {
-                    return;
-                }
-                match node::request(&self.node_addr, &self.node_token, cmd, block.as_deref()) {
+            Job::Bridge(Some((ip, ports))) => self.bridge_start(&ip, &ports),
+            Job::BridgeTakeOver(ip, ports) => {
+                self.busy(Some("останавливаю блоки UGCTL Server Node…"));
+                let r = node::request(self.node_or_default(), &self.node_token, "stop", None);
+                self.busy(None);
+                match r {
                     Ok(r) => {
-                        self.toast(if r.ok { Tone::Ok } else { Tone::Warn }, format!("Узел: {}", r.message));
-                        self.edit(|st| {
-                            st.node = Some(r.blocks);
-                            st.node_err = None;
-                        });
+                        self.toast(Tone::Ok, format!("Узел: {}", r.message.lines().next().unwrap_or("")));
+                        std::thread::sleep(Duration::from_millis(500));
+                        self.bridge_start(&ip, &ports);
                     }
                     Err(e) => self.toast(Tone::Err, e),
                 }
             }
-            Job::NodeLog(on) => {
-                self.node_sub = None;
-                if on && !self.node_addr.is_empty() {
-                    match LogSub::start(
-                        &self.node_addr,
-                        &self.node_token,
-                        self.node_sink.clone(),
-                        self.node_blocks.clone(),
-                    ) {
-                        Ok(s) => self.node_sub = Some(s),
-                        Err(e) => self.toast(Tone::Err, e),
-                    }
-                }
-                let on = self.node_sub.is_some();
-                self.edit(|st| st.node_log = on);
+            Job::BridgeWrites(on) => {
+                self.bridge_writes = on;
+                self.edit(|st| st.bridge_writes = on);
             }
+            Job::BridgeCall(c) => self.bridge_call(c),
             Job::ReleaseFromNode(block, role, addr) => {
                 self.busy(Some("останавливаю блок узла, чтобы освободить плату…"));
-                match node::request(&self.node_addr, &self.node_token, "stop", Some(&block)) {
-                    Ok(r) => {
-                        self.edit(|st| st.node = Some(r.blocks));
+                match node::request(self.node_or_default(), &self.node_token, "stop", Some(&block)) {
+                    Ok(_) => {
                         // узел закрыл соединение с платой; прошивке нужно мгновение, чтобы принять новое
                         std::thread::sleep(Duration::from_millis(400));
                         self.busy(None);
@@ -1038,13 +1034,10 @@ impl Io {
             if virt || !e.contains("TCP принят") {
                 return (None, None);
             }
-            let holder = s
-                .node_blocks
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-                .or_else(|| s.st.lock().unwrap_or_else(|e| e.into_inner()).node.clone())
-                .and_then(|b| b.into_iter().find(|b| b.holds(addr)));
+            // узел спрашиваем только сейчас, когда плата занята: опроса в фоне нет
+            let holder = node::request(s.node_or_default(), &s.node_token, "status", None)
+                .ok()
+                .and_then(|r| r.blocks.into_iter().find(|b| b.holds(addr)));
             match holder {
                 Some(b) => (
                     Some(format!(
@@ -1274,50 +1267,188 @@ impl Io {
         compare_responses(&req.device_id, req.command_code, &real, &virt)
     }
 
-    fn node_tick(&mut self) {
+    fn node_or_default(&self) -> &str {
         if self.node_addr.is_empty() {
-            return;
+            node::DEFAULT_ADDR
+        } else {
+            &self.node_addr
         }
-        if let Some(sub) = &self.node_sub {
-            let err = sub.error.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(e) = err {
-                self.node_sub = None;
-                self.edit(|st| st.node_log = false);
-                self.toast(Tone::Warn, format!("Журнал узла: {e}"));
+    }
+
+    fn bridge_start(&mut self, ip: &str, ports: &[(Role, u16)]) {
+        self.bridge = None;
+        let me = std::sync::Mutex::new(self.me.clone());
+        let ctx = self.ctx.clone();
+        let r = Bridge::start(ip, ports, move |c| {
+            let ok = me.lock().unwrap_or_else(|e| e.into_inner()).send(Job::BridgeCall(c)).is_ok();
+            ctx.request_repaint();
+            ok
+        });
+        match r {
+            Ok(b) => {
+                let d = b.describe();
+                self.bridge = Some(b);
+                self.toast(Tone::Ok, format!("Мост для UGCTL: {d}"));
+                self.edit(|st| {
+                    st.bridge = Some(d);
+                    st.bridge_err = None;
+                    st.bridge_node_busy = false;
+                });
+            }
+            Err(e) => {
+                let node_busy = e.contains("занят")
+                    && node::request(self.node_or_default(), &self.node_token, "status", None)
+                        .is_ok_and(|r| r.blocks.iter().any(|b| b.state == "running"));
+                let msg = if node_busy {
+                    format!("{e}: его держит UGCTL Server Node. Студия заменяет узел в регулировке — остановите блоки узла.")
+                } else if e.contains("занят") {
+                    format!("{e}: его держит другая программа (ugctl-node, grpc-com-server, вторая H7 Studio).")
+                } else {
+                    e
+                };
+                self.toast(Tone::Err, format!("Мост для UGCTL не запущен: {msg}"));
+                self.edit(|st| {
+                    st.bridge = None;
+                    st.bridge_err = Some(msg);
+                    st.bridge_node_busy = node_busy;
+                });
             }
         }
-        let lines: Vec<String> = std::mem::take(&mut *self.node_sink.lock().unwrap_or_else(|e| e.into_inner()));
-        let blocks = self.node_blocks.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if !lines.is_empty() || blocks.is_some() {
+    }
+
+    /// Запрос UGCTL: та же очередь и то же соединение, что у студии.
+    fn bridge_call(&mut self, c: bridge::Call) {
+        let bridge::Call { role, tag, pb: req_pb, peer, reply } = c;
+        let t0 = Instant::now();
+        let cmd_err = |msg: String, status: i32| -> Result<Vec<u8>, tonic::Status> {
+            Ok(pb::CommandResponse { status, message: msg, read_data: vec![] }.encode_to_vec())
+        };
+        let fail = |msg: String| -> Result<Vec<u8>, tonic::Status> {
+            if tag == frame::TAG_SEND_COMMAND {
+                cmd_err(msg, 2)
+            } else {
+                Err(tonic::Status::unavailable(msg))
+            }
+        };
+        let (board_role, link) = {
+            let g = self.st.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                g.status.as_ref().and_then(|s| s.parameters.get("board_role")).and_then(|r| Role::from_key(r)),
+                g.link.clone(),
+            )
+        };
+        let req =
+            (tag == frame::TAG_SEND_COMMAND).then(|| pb::CommandRequest::decode(req_pb.as_slice()).ok()).flatten();
+        let what = match &req {
+            Some(r) => format!("{} {}", pb::cmd_name(r.command_code), r.device_id),
+            None => match tag {
+                frame::TAG_GET_DEVICES => "GetDevices".into(),
+                frame::TAG_GET_BLOCK_STATUS => "GetBlockStatus".into(),
+                _ => "?".into(),
+            },
+        };
+        let label = format!("UGCTL [{peer} → {}] {what}", role.name());
+        self.edit(|st| {
+            st.bridge_n += 1;
+            st.bridge_peer = Some(peer.clone());
+        });
+        let answer = if self.client.is_none() || link.is_none() {
+            fail("H7 Studio не подключена к плате — подключитесь на Обзоре".into())
+        } else if board_role.is_some_and(|r| r != role) {
+            fail(format!(
+                "плата сейчас в роли {}, а запрос пришёл на порт {}",
+                board_role.map(|r| r.name()).unwrap_or("?"),
+                role.name()
+            ))
+        } else if req.as_ref().is_some_and(|r| r.command_code != pb::CMD_READ) && !self.bridge_writes {
             let t = self.now();
+            let line = format!("{label} → отклонено: запись от UGCTL закрыта в H7 Studio");
             if let Some(ses) = &mut self.session {
-                for l in &lines {
-                    ses.log("N", l);
+                ses.log("U", &line);
+            }
+            self.edit(|st| push_log(st, t, LogSrc::External, vec![line]));
+            cmd_err("H7 Studio: запись от UGCTL закрыта (замок 🔒 или «UGCTL только читает»)".into(), 2)
+        } else {
+            match self.rpc_as(tag, &req_pb, &label, true) {
+                None => fail("нет связи с платой".into()),
+                Some(ex) => match &ex.err {
+                    Some(e) if tag == frame::TAG_SEND_COMMAND => cmd_err(
+                        e.clone(),
+                        if e.contains("timed out") || e.contains("Resource temporarily") { 3 } else { 2 },
+                    ),
+                    Some(e) => Err(tonic::Status::unavailable(e.clone())),
+                    None => {
+                        let body = ex.rx[frame::HEADER..].to_vec();
+                        if let (Some(r), Ok(resp)) = (&req, client::decode_command(&ex)) {
+                            self.after_ugctl(r, resp, ex.ms);
+                        }
+                        Ok(body)
+                    }
+                },
+            }
+        };
+        if tag == frame::TAG_SEND_COMMAND {
+            if let (Some(b), Ok(resp)) = (&mut self.bridge, &answer) {
+                let us = u32::try_from(t0.elapsed().as_micros()).unwrap_or(u32::MAX);
+                let bt = req.as_ref().map_or(0, |r| r.block_type);
+                let handler = if self.st.lock().unwrap_or_else(|e| e.into_inner()).link_virtual {
+                    "H7 Studio → виртуальная плата"
+                } else {
+                    "H7 Studio → плата STM32"
+                };
+                b.trace(role, bt, &peer, us, &req_pb, resp, handler);
+            }
+        }
+        let _ = reply.send(answer);
+    }
+
+    /// После команды UGCTL: значения на «Регулировке» и в «Устройствах» — как после своей команды.
+    fn after_ugctl(&mut self, r: &pb::CommandRequest, resp: pb::CommandResponse, ms: f64) {
+        let device = r.device_id.clone();
+        let (resp, ms, cmd) = if r.command_code != pb::CMD_READ && resp.status == 1 {
+            // UGCTL записал: перечитать, чтобы студия показала, что теперь на плате
+            match self.read_quiet(&device) {
+                Ok((rr, m)) => (rr, m, pb::CMD_READ),
+                Err(_) => return,
+            }
+        } else {
+            (resp, ms, r.command_code)
+        };
+        let res = CmdResult {
+            device: device.clone(),
+            cmd,
+            status: resp.status,
+            decoded: frame::decode_read_data(&resp.read_data),
+            message: resp.message,
+            read_data: resp.read_data,
+            ms,
+        };
+        let t = self.now();
+        self.edit(|st| {
+            if let (true, Some(v)) = (
+                cmd == pb::CMD_READ && res.status == 1,
+                res.decoded.as_ref().and_then(|d| frame::value_for(&device, d)),
+            ) {
+                if !matches!(catalog::kind_of(&device), catalog::Kind::Read | catalog::Kind::Hex) {
+                    st.known.insert(device.clone(), v);
+                }
+                if let Some(w) = st.watch.iter_mut().find(|w| w.id == device) {
+                    w.t = t;
+                    apply_read(
+                        w,
+                        &Ok((
+                            pb::CommandResponse {
+                                status: res.status,
+                                message: res.message.clone(),
+                                read_data: res.read_data.clone(),
+                            },
+                            ms,
+                        )),
+                    );
                 }
             }
-            self.edit(|st| {
-                if let Some(b) = blocks {
-                    st.node = Some(b);
-                    st.node_err = None;
-                }
-                push_log(st, t, LogSrc::External, lines);
-            });
-        }
-        // без подписки — раз в 3 с короткий status (узла может не быть: отказ приходит сразу)
-        if self.node_sub.is_none() && self.last_node.elapsed() > Duration::from_secs(3) {
-            self.last_node = Instant::now();
-            let r = node::request(&self.node_addr, &self.node_token, "status", None);
-            self.edit(|st| match r {
-                Ok(r) => {
-                    st.node = Some(r.blocks);
-                    st.node_err = None;
-                }
-                Err(e) => {
-                    st.node = None;
-                    st.node_err = Some(e);
-                }
-            });
-        }
+            st.reads.insert(device, res);
+        });
     }
 
     /// Тихий READ (без записи в журнал обмена) для наблюдения и регулировки.
@@ -1425,6 +1556,11 @@ impl Io {
 
     /// Обмен с записью в журнал. `None` — нет соединения.
     fn rpc(&mut self, tag: u8, pb_req: &[u8], what: &str) -> Option<Exchange> {
+        self.rpc_as(tag, pb_req, what, false)
+    }
+
+    /// `external` — запрос пришёл от UGCTL через мост.
+    fn rpc_as(&mut self, tag: u8, pb_req: &[u8], what: &str, external: bool) -> Option<Exchange> {
         let c = self.client.as_mut()?;
         let ex = c.rpc(tag, pb_req);
         let addr = c.addr.clone();
@@ -1444,7 +1580,7 @@ impl Io {
             ms: ex.ms,
             result,
             ok,
-            external: false,
+            external,
             diff: diff.clone(),
         };
         if let Some(d) = &diff {
@@ -2261,12 +2397,91 @@ mod tests {
         });
         let w = Worker::spawn(egui::Context::default(), 300, 0);
         w.send(Job::NodeCfg(node_addr, String::new()));
-        wait(&w, 5.0, "узел", |s| s.node.is_some());
         w.send(Job::Connect(Role::Bu, board_addr));
         let s = wait(&w, 5.0, "диагноз", |s| s.board_busy_node.is_some());
         assert!(s.link.is_none());
         assert_eq!(s.board_busy_node.as_deref(), Some("BU"));
         assert!(s.net_hint.unwrap_or_default().contains("UGCTL Server Node"));
+    }
+
+    /// UGCTL без узла: gRPC-клиент (как UGCTL) ходит в мост студии, студия — в виртуальную плату.
+    /// Статус, чтение, запрет записи замком, запись, трасса, чужой порт и значение на «Регулировке».
+    #[test]
+    fn ugctl_bridge_without_node() {
+        if !vboard::AVAILABLE {
+            return;
+        }
+        use prost::Message;
+        let _g = vboard::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let port = 51935;
+        let _vb = VBoard::start(port, Pg14::Low).unwrap();
+        let w = Worker::spawn(egui::Context::default(), 800, 0);
+        w.send(Job::Connect(Role::Bu, format!("127.0.0.1:{port}")));
+        wait(&w, 5.0, "подключение", |s| s.link.is_some() && s.status.is_some());
+        w.send(Job::Bridge(Some(("127.0.0.1".into(), vec![(Role::Bu, 50171), (Role::Bz, 50172)]))));
+        wait(&w, 5.0, "мост", |s| s.bridge.is_some());
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let call = |port: u16, method: &str, body: Vec<u8>| -> Result<Vec<u8>, tonic::Status> {
+            rt.block_on(async {
+                let ch = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
+                    .unwrap()
+                    .connect()
+                    .await
+                    .map_err(|e| tonic::Status::unavailable(e.to_string()))?;
+                let mut g = tonic::client::Grpc::new(ch);
+                g.ready().await.map_err(|e| tonic::Status::unavailable(e.to_string()))?;
+                let path = format!("/{}/{method}", bridge::SERVICE).parse().unwrap();
+                g.unary(tonic::Request::new(body), path, crate::core::bridge::test_codec())
+                    .await
+                    .map(|r| r.into_inner())
+            })
+        };
+        let send = |id: &str, code: i32, payload: Option<pb::Payload>| -> pb::CommandResponse {
+            let req =
+                pb::CommandRequest { block_type: pb::BLOCK_BU, device_id: id.into(), command_code: code, payload };
+            pb::CommandResponse::decode(call(50171, "SendCommand", req.encode_to_vec()).unwrap().as_slice()).unwrap()
+        };
+
+        let st = pb::GetBlockStatusResponse::decode(call(50171, "GetBlockStatus", vec![]).unwrap().as_slice()).unwrap();
+        assert_eq!(st.parameters.get("board_role").map(String::as_str), Some("BU"));
+        let devs = pb::GetDeviceResponse::decode(call(50171, "GetDevices", vec![]).unwrap().as_slice()).unwrap();
+        assert!(devs.devices.len() > 10);
+        assert_eq!(send("bu_controller_firmware", pb::CMD_READ, None).status, 1);
+
+        // запись закрыта, пока студия не разрешила
+        w.send(Job::BridgeWrites(false));
+        let r = send("bu_attenuator_msv", pb::CMD_WRITE, catalog::payload_for("bu_attenuator_msv", 9.0));
+        assert_eq!(r.status, 2);
+        assert!(r.message.contains("закрыта"), "{}", r.message);
+
+        w.send(Job::BridgeWrites(true));
+        wait(&w, 2.0, "запись открыта", |s| s.bridge_writes);
+        let r = send("bu_attenuator_msv", pb::CMD_WRITE, catalog::payload_for("bu_attenuator_msv", 9.0));
+        assert_eq!(r.status, 1, "{}", r.message);
+        let s = wait(&w, 3.0, "значение на Регулировке", |s| {
+            s.known.get("bu_attenuator_msv") == Some(&9.0)
+        });
+        assert!(s
+            .txns
+            .iter()
+            .any(|t| t.external && t.what.starts_with("UGCTL") && t.what.contains("WRITE bu_attenuator_msv")));
+        assert!(s.bridge_n >= 5);
+
+        // порт БЗ, а плата в роли БУ — честный отказ
+        let e = call(50172, "GetBlockStatus", vec![]).unwrap_err();
+        assert_eq!(e.code(), tonic::Code::Unavailable);
+        assert!(e.message().contains("роли"), "{}", e.message());
+        // неизвестный метод
+        assert_eq!(call(50171, "Nope", vec![]).unwrap_err().code(), tonic::Code::Unimplemented);
+
+        // второй мост на тех же портах не встанет и скажет почему
+        let again = Bridge::start("127.0.0.1", &[(Role::Bu, 50171)], |_| true);
+        assert!(again.err().unwrap().contains("занят"));
+
+        w.send(Job::Bridge(None));
+        wait(&w, 2.0, "мост остановлен", |s| s.bridge.is_none());
+        assert!(call(50171, "GetBlockStatus", vec![]).is_err());
     }
 
     /// Сверка с виртуальной платой: одинаковый код прошивки — расхождений нет;

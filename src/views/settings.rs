@@ -63,11 +63,17 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                 "каждый запрос к плате — и в код прошивки студии, расхождения в «Обмене»",
             );
             ui.end_row();
+            ui.label("Порты моста для UGCTL (БУ / БЗ)");
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut d.bridge_port_bu).range(1..=65535));
+                ui.add(egui::DragValue::new(&mut d.bridge_port_bz).range(1..=65535));
+            });
+            ui.end_row();
             ui.label("UGCTL Server Node (порт управления)");
             ui.add(
                 egui::TextEdit::singleline(&mut d.node_addr)
                     .desired_width(220.0)
-                    .hint_text("127.0.0.1:50050, пусто — не опрашивать"),
+                    .hint_text("127.0.0.1:50050 — спрашивается только при конфликте"),
             );
             ui.end_row();
             ui.label("control_token узла");

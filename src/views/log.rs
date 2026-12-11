@@ -59,7 +59,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                 }) {
                     let c = if l.text.starts_with("=== студия") {
                         p.warn
-                    } else if l.text.starts_with("NODE") {
+                    } else if l.text.starts_with("UGCTL") {
                         if l.text.contains("ОШИБКА") {
                             p.err
                         } else {
