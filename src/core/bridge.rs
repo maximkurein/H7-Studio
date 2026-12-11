@@ -33,8 +33,37 @@ pub struct Call {
     pub role: Role,
     pub tag: u8,
     pub pb: Vec<u8>,
-    pub peer: String,
+    pub trace: TraceMetadata,
     pub reply: oneshot::Sender<Result<Vec<u8>, Status>>,
+}
+
+pub struct TraceMetadata {
+    pub peer: String,
+    client: String,
+    trace_id: String,
+    origin: String,
+    udp_packet: Vec<u8>,
+    proxy_us: u32,
+}
+
+impl TraceMetadata {
+    fn from_request(req: &tonic::Request<Vec<u8>>) -> Self {
+        let header = |key: &str| req.metadata().get(key).and_then(|v| v.to_str().ok());
+        // Only the bounded trace headers are published to SubscribeTrace subscribers.
+        let text = |key| header(key).unwrap_or_default().chars().take(64).collect();
+        let udp_packet = header("x-ugctl-udp")
+            .filter(|hex| hex.len() <= 1024 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|hex| frame::parse_hex(hex).ok())
+            .unwrap_or_default();
+        Self {
+            peer: req.remote_addr().map(|a| a.to_string()).unwrap_or_default(),
+            client: text("x-ugctl-client"),
+            trace_id: text("x-ugctl-trace-id"),
+            origin: text("x-ugctl-origin"),
+            udp_packet,
+            proxy_us: header("x-ugctl-proxy-us").and_then(|s| s.trim().parse().ok()).unwrap_or_default(),
+        }
+    }
 }
 
 /// Трасса для `SubscribeTrace`: protobuf `TraceEvent`. `request` / `response` — сами сообщения
@@ -51,6 +80,16 @@ pub struct TraceEvent {
     pub server: String,
     #[prost(string, tag = "5")]
     pub peer: String,
+    #[prost(string, tag = "6")]
+    pub client: String,
+    #[prost(string, tag = "7")]
+    pub trace_id: String,
+    #[prost(string, tag = "8")]
+    pub origin: String,
+    #[prost(bytes = "vec", tag = "9")]
+    pub udp_packet: Vec<u8>,
+    #[prost(uint32, tag = "10")]
+    pub proxy_us: u32,
     #[prost(string, tag = "11")]
     pub handler: String,
     #[prost(bytes = "vec", tag = "12")]
@@ -106,9 +145,9 @@ struct Svc {
 
 impl Svc {
     async fn call_board(&self, tag: u8, req: tonic::Request<Vec<u8>>) -> Result<tonic::Response<Vec<u8>>, Status> {
-        let peer = req.remote_addr().map(|a| a.to_string()).unwrap_or_default();
+        let trace = TraceMetadata::from_request(&req);
         let (reply, rx) = oneshot::channel();
-        let call = Call { role: self.role, tag, pb: req.into_inner(), peer, reply };
+        let call = Call { role: self.role, tag, pb: req.into_inner(), trace, reply };
         if !(self.jobs)(call) {
             return Err(Status::unavailable("H7 Studio закрывается"));
         }
@@ -271,7 +310,16 @@ impl Bridge {
 
     /// Отдать подписчикам `SubscribeTrace` команду UGCTL, прошедшую через студию.
     #[allow(clippy::too_many_arguments)]
-    pub fn trace(&mut self, role: Role, block_type: i32, peer: &str, us: u32, req: &[u8], resp: &[u8], handler: &str) {
+    pub fn trace(
+        &mut self,
+        role: Role,
+        block_type: i32,
+        meta: TraceMetadata,
+        us: u32,
+        req: &[u8],
+        resp: &[u8],
+        handler: &str,
+    ) {
         if self.trace.receiver_count() == 0 {
             return;
         }
@@ -281,7 +329,12 @@ impl Bridge {
             timestamp_unix_ms: chrono::Utc::now().timestamp_millis().max(0) as u64,
             duration_us: us,
             server: role.key().into(),
-            peer: peer.into(),
+            peer: meta.peer,
+            client: meta.client,
+            trace_id: meta.trace_id,
+            origin: meta.origin,
+            udp_packet: meta.udp_packet,
+            proxy_us: meta.proxy_us,
             handler: handler.into(),
             request: req.to_vec(),
             response: resp.to_vec(),
@@ -308,4 +361,69 @@ impl Drop for Bridge {
 #[cfg(test)]
 pub fn test_codec() -> impl Codec<Encode = Vec<u8>, Decode = Vec<u8>> {
     RawCodec
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prost::Message;
+    use std::time::Duration;
+    use tonic::client::Grpc;
+    use tonic::transport::Endpoint;
+
+    #[test]
+    fn command_trace_retains_client_metadata() {
+        let (jobs, mut calls) = tokio::sync::mpsc::unbounded_channel();
+        let mut bridge = Bridge::start("127.0.0.1", &[(Role::Bu, 0)], move |call| jobs.send(call).is_ok()).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let channel =
+                    Endpoint::from_shared(format!("http://{}", bridge.addrs[0].1)).unwrap().connect().await.unwrap();
+                let mut client = Grpc::new(channel);
+                client.ready().await.unwrap();
+                let path = format!("/{SERVICE}/SubscribeTrace").parse().unwrap();
+                let mut events = client
+                    .server_streaming(tonic::Request::new(Vec::new()), path, RawCodec)
+                    .await
+                    .unwrap()
+                    .into_inner();
+
+                for (name, id) in [("ugctl-gui", "gui-42"), ("ugctl-gui-poll", ""), ("udp-proxy", ""), ("", "")] {
+                    let mut req = tonic::Request::new(vec![8, 2]);
+                    if !name.is_empty() {
+                        req.metadata_mut().insert("x-ugctl-client", name.parse().unwrap());
+                    }
+                    if !id.is_empty() {
+                        req.metadata_mut().insert("x-ugctl-trace-id", id.parse().unwrap());
+                    }
+                    if name == "udp-proxy" {
+                        req.metadata_mut().insert("x-ugctl-origin", "127.0.0.1:54321".parse().unwrap());
+                        req.metadata_mut().insert("x-ugctl-udp", "0aff".parse().unwrap());
+                        req.metadata_mut().insert("x-ugctl-proxy-us", "123".parse().unwrap());
+                    }
+                    client.ready().await.unwrap();
+                    let path = format!("/{SERVICE}/SendCommand").parse().unwrap();
+                    let (reply, ()) = tokio::join!(client.unary(req, path, RawCodec), async {
+                        let call = calls.recv().await.unwrap();
+                        let resp = vec![8, 1];
+                        bridge.trace(call.role, 2, call.trace, 10, &call.pb, &resp, "test");
+                        call.reply.send(Ok(resp)).unwrap();
+                    });
+                    assert_eq!(reply.unwrap().into_inner(), vec![8, 1]);
+                    let bytes = events.message().await.unwrap().unwrap();
+                    let ev = TraceEvent::decode(bytes.as_slice()).unwrap();
+                    assert_eq!(ev.client, name);
+                    assert_eq!(ev.trace_id, id);
+                    if name == "udp-proxy" {
+                        assert_eq!(ev.origin, "127.0.0.1:54321");
+                        assert_eq!(ev.udp_packet, [0x0a, 0xff]);
+                        assert_eq!(ev.proxy_us, 123);
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        });
+    }
 }

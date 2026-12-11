@@ -1,7 +1,7 @@
 # H7 Studio
 
 Настольная студия для платы контроллера БУ/БЗ на **NUCLEO-H743ZI2** (STM32H743ZIT6),
-в том же духе, что Pill Studio и TL Studio. Rust + egui, один бинарник, macOS и Windows. Версия **1.0.1**.
+в том же духе, что Pill Studio и TL Studio. Rust + egui, один бинарник, macOS и Windows. Версия **1.0.2**.
 
 Прошивка живёт в соседнем репозитории `H743ZI2` (`~/Project/ProjectSTM/H743ZI2`);
 студия говорит с ней по nanopb-TCP (`[len LE 4][tag][protobuf]`), читает лог USART3

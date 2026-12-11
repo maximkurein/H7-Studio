@@ -1318,7 +1318,7 @@ impl Io {
 
     /// Запрос UGCTL: та же очередь и то же соединение, что у студии.
     fn bridge_call(&mut self, c: bridge::Call) {
-        let bridge::Call { role, tag, pb: req_pb, peer, reply } = c;
+        let bridge::Call { role, tag, pb: req_pb, trace, reply } = c;
         let t0 = Instant::now();
         let cmd_err = |msg: String, status: i32| -> Result<Vec<u8>, tonic::Status> {
             Ok(pb::CommandResponse { status, message: msg, read_data: vec![] }.encode_to_vec())
@@ -1347,10 +1347,10 @@ impl Io {
                 _ => "?".into(),
             },
         };
-        let label = format!("UGCTL [{peer} → {}] {what}", role.name());
+        let label = format!("UGCTL [{} → {}] {what}", trace.peer, role.name());
         self.edit(|st| {
             st.bridge_n += 1;
-            st.bridge_peer = Some(peer.clone());
+            st.bridge_peer = Some(trace.peer.clone());
         });
         let answer = if self.client.is_none() || link.is_none() {
             fail("H7 Studio не подключена к плате — подключитесь на экране «Связь»".into())
@@ -1396,7 +1396,7 @@ impl Io {
                 } else {
                     "H7 Studio → плата STM32"
                 };
-                b.trace(role, bt, &peer, us, &req_pb, resp, handler);
+                b.trace(role, bt, trace, us, &req_pb, resp, handler);
             }
         }
         let _ = reply.send(answer);
@@ -2451,7 +2451,10 @@ mod tests {
         let w = Worker::spawn(egui::Context::default(), 800, 0);
         w.send(Job::Connect(Role::Bu, format!("127.0.0.1:{port}")));
         wait(&w, 5.0, "подключение", |s| s.link.is_some() && s.status.is_some());
-        w.send(Job::Bridge(Some(("127.0.0.1".into(), vec![(Role::Bu, 50171), (Role::Bz, 50172)]))));
+        let listeners = [(); 2].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        let [bu_port, bz_port] = listeners.each_ref().map(|listener| listener.local_addr().unwrap().port());
+        drop(listeners);
+        w.send(Job::Bridge(Some(("127.0.0.1".into(), vec![(Role::Bu, bu_port), (Role::Bz, bz_port)]))));
         wait(&w, 5.0, "мост", |s| s.bridge.is_some());
 
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -2473,12 +2476,13 @@ mod tests {
         let send = |id: &str, code: i32, payload: Option<pb::Payload>| -> pb::CommandResponse {
             let req =
                 pb::CommandRequest { block_type: pb::BLOCK_BU, device_id: id.into(), command_code: code, payload };
-            pb::CommandResponse::decode(call(50171, "SendCommand", req.encode_to_vec()).unwrap().as_slice()).unwrap()
+            pb::CommandResponse::decode(call(bu_port, "SendCommand", req.encode_to_vec()).unwrap().as_slice()).unwrap()
         };
 
-        let st = pb::GetBlockStatusResponse::decode(call(50171, "GetBlockStatus", vec![]).unwrap().as_slice()).unwrap();
+        let st =
+            pb::GetBlockStatusResponse::decode(call(bu_port, "GetBlockStatus", vec![]).unwrap().as_slice()).unwrap();
         assert_eq!(st.parameters.get("board_role").map(String::as_str), Some("BU"));
-        let devs = pb::GetDeviceResponse::decode(call(50171, "GetDevices", vec![]).unwrap().as_slice()).unwrap();
+        let devs = pb::GetDeviceResponse::decode(call(bu_port, "GetDevices", vec![]).unwrap().as_slice()).unwrap();
         assert!(devs.devices.len() > 10);
         assert_eq!(send("bu_controller_firmware", pb::CMD_READ, None).status, 1);
 
@@ -2502,19 +2506,19 @@ mod tests {
         assert!(s.bridge_n >= 5);
 
         // порт БЗ, а плата в роли БУ — честный отказ
-        let e = call(50172, "GetBlockStatus", vec![]).unwrap_err();
+        let e = call(bz_port, "GetBlockStatus", vec![]).unwrap_err();
         assert_eq!(e.code(), tonic::Code::Unavailable);
         assert!(e.message().contains("роли"), "{}", e.message());
         // неизвестный метод
-        assert_eq!(call(50171, "Nope", vec![]).unwrap_err().code(), tonic::Code::Unimplemented);
+        assert_eq!(call(bu_port, "Nope", vec![]).unwrap_err().code(), tonic::Code::Unimplemented);
 
         // второй мост на тех же портах не встанет и скажет почему
-        let again = Bridge::start("127.0.0.1", &[(Role::Bu, 50171)], |_| true);
+        let again = Bridge::start("127.0.0.1", &[(Role::Bu, bu_port)], |_| true);
         assert!(again.err().unwrap().contains("занят"));
 
         w.send(Job::Bridge(None));
         wait(&w, 2.0, "мост остановлен", |s| s.bridge.is_none());
-        assert!(call(50171, "GetBlockStatus", vec![]).is_err());
+        assert!(call(bu_port, "GetBlockStatus", vec![]).is_err());
     }
 
     /// Сверка с виртуальной платой: одинаковый код прошивки — расхождений нет;
