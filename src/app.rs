@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
     Overview,
+    State,
     Board,
     Mcu,
     Memory,
@@ -37,23 +38,27 @@ pub enum View {
 
 /// (экран, значок, название, подсказка)
 pub const NAV: &[(View, &str, &str, &str)] = &[
-    (View::Overview, "◉", "Обзор", "связи и главное о плате"),
+    (View::Overview, "◉", "Связь", "UGCTL → студия → плата: подключение, мост, виртуальная плата"),
+    (View::Tune, "◐", "Регулировка", "тракт, процесс и пуск — с чтением обратно и откатом"),
+    (View::State, "◔", "Состояние", "лампочки BLOCK_STATE, датчики с графиками, события"),
+    (View::Exchange, "⇄", "Журнал", "команды студии и UGCTL, лог платы, разбор байтов"),
+    (View::Devices, "☷", "Устройства", "READ / WRITE по каждому устройству роли"),
+    (View::Checks, "✓", "Проверки", "шаги START.md автоматически"),
+    (View::Role, "⇅", "Роль и перемычка", "PG14, DD25, адреса БУ / БЗ / UNDEFINED"),
+    (View::Swd, "⚙", "SWD-отладка", "OpenOCD / симулятор: ядро, исходники, регистры, CFSR/HFSR"),
+    (View::Buses, "≣", "Шины и выводы", "что прошивка выставила на шины и стробы"),
     (View::Board, "▦", "Плата NUCLEO", "NUCLEO-H743ZI2, разъёмы и цепи БУ/БЗ"),
     (View::Mcu, "⊞", "Контроллер", "STM32H743ZIT6: структура, шины, такты, выводы"),
     (View::Memory, "▤", "Память и векторы", "Flash/RAM/D2 ETH DMA/MPU и таблица NVIC"),
     (View::Rtos, "⟳", "FreeRTOS", "задачи, стеки, куча, сторож, поток данных"),
-    (View::Role, "⇅", "Роль и перемычка", "PG14, DD25, адреса БУ / БЗ / UNDEFINED"),
-    (View::Devices, "☷", "Устройства", "READ / WRITE по каждому устройству роли"),
-    (View::Tune, "◐", "Регулировка", "наблюдение с графиками, аттенюаторы и ключи, журнал с откатом"),
-    (View::Exchange, "⇄", "Обмен", "кадры nanopb-TCP, подробный разбор и переход в Zed"),
     (View::Proto, "§", "Протокол (proto)", "справочник device_control.proto, wire-теги и лимиты nanopb"),
     (View::Code, "⌘", "Код (Zed)", "исходники app/, запуск Zed и горячая пересборка"),
-    (View::Buses, "≣", "Шины и выводы", "что прошивка выставила на шины и стробы"),
-    (View::Log, "☰", "Лог USART3", "текстовый лог прошивки"),
-    (View::Checks, "✓", "Проверки", "шаги START.md автоматически"),
-    (View::Swd, "⚙", "SWD-отладка", "OpenOCD / симулятор: ядро, исходники, регистры, CFSR/HFSR"),
+    (View::Log, "☰", "Лог платы", "текстовый лог прошивки USART3"),
     (View::Settings, "⚒", "Настройки", "адреса, порты, OpenOCD, Zed, прошивка"),
 ];
+
+/// Рабочие экраны — всегда на виду; остальное — в свёрнутом разделе «Инженерам».
+const PRIMARY: usize = 4;
 
 pub enum Act {
     Job(Box<Job>),
@@ -121,6 +126,7 @@ impl Shared {
 
 #[derive(Default)]
 pub struct ViewState {
+    pub overview: views::overview::St,
     pub board: views::board::St,
     pub mcu: views::mcu::St,
     pub memory: views::memory::St,
@@ -453,14 +459,38 @@ impl App {
             .exact_width(212.0)
             .frame(egui::Frame::new().fill(p.bg2).inner_margin(egui::Margin::symmetric(8, 10)))
             .show(ctx, |ui| {
-                for (v, icon, title, hint) in NAV {
-                    let sel = sh.view == *v;
+                let item = |ui: &mut egui::Ui, (v, icon, title, hint): &(View, &str, &str, &str), big: bool| {
+                    let sel = sh.view == *v || (*v == View::Exchange && sh.view == View::Log);
                     let text =
-                        RichText::new(format!("{icon}  {title}")).size(14.0).color(if sel { p.accent } else { p.fg });
-                    if ui.add_sized([196.0, 30.0], egui::Button::selectable(sel, text)).on_hover_text(*hint).clicked() {
+                        RichText::new(format!("{icon}  {title}")).size(if big { 15.0 } else { 13.0 }).color(if sel {
+                            p.accent
+                        } else if big {
+                            p.fg
+                        } else {
+                            p.fg2
+                        });
+                    let b = egui::Button::selectable(sel, text);
+                    if ui.add_sized([196.0, if big { 36.0 } else { 26.0 }], b).on_hover_text(*hint).clicked() {
                         sh.act(Act::Go(*v));
                     }
+                };
+                for n in &NAV[..PRIMARY] {
+                    item(ui, n, true);
                 }
+                ui.add_space(10.0);
+                let eng = &NAV[PRIMARY..NAV.len() - 2];
+                let in_eng = eng.iter().any(|n| n.0 == sh.view);
+                egui::CollapsingHeader::new(RichText::new("Инженерам").color(p.muted))
+                    .id_salt("eng")
+                    .default_open(in_eng)
+                    .open(in_eng.then_some(true))
+                    .show(ui, |ui| {
+                        for n in eng {
+                            item(ui, n, false);
+                        }
+                    });
+                ui.add_space(6.0);
+                item(ui, &NAV[NAV.len() - 1], false);
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     ui.hyperlink_to(
                         RichText::new("github.com/maximkurein/H7-Studio").small(),
@@ -533,7 +563,8 @@ impl eframe::App for App {
                 let sh = &self.sh;
                 let vs = &mut self.vs;
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match sh.view {
-                    View::Overview => views::overview::show(ui, sh),
+                    View::Overview => views::overview::show(ui, sh, &mut vs.overview),
+                    View::State => views::state::show(ui, sh, &mut vs.tune),
                     View::Board => views::board::show(ui, sh, &mut vs.board),
                     View::Mcu => views::mcu::show(ui, sh, &mut vs.mcu),
                     View::Memory => views::memory::show(ui, sh, &mut vs.memory),

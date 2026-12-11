@@ -7,6 +7,7 @@ use crate::core::catalog::{self, Kind};
 use crate::core::frame;
 use crate::core::pb;
 use crate::core::session;
+use crate::kit::*;
 use crate::widgets::*;
 use crate::worker::{fmt_value, Job, WatchItem};
 use eframe::egui::{self, Color32, RichText, Sense, Stroke};
@@ -28,13 +29,19 @@ pub struct St {
     p_speed: f32,
     /// Слово генератора СД, hex.
     sd_word: String,
+    /// Аттенюатор, открытый для регулировки (плитка на схеме).
+    sel_att: Option<String>,
+    /// Последнее увиденное значение и когда его поменял UGCTL — для подсветки плитки.
+    seen: HashMap<String, f64>,
+    flash: HashMap<String, std::time::Instant>,
+    /// Для какого соединения «Состояние» уже прочитало датчики при открытии.
+    pub(crate) state_read: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Path,
     Process,
-    Block,
 }
 
 impl Default for St {
@@ -47,7 +54,6 @@ impl Default for St {
             // обход экранов для скриншотов может открыть нужную вкладку
             tab: match std::env::var("APP_SHOTS_TAB").as_deref() {
                 Ok("process") => Tab::Process,
-                Ok("block") => Tab::Block,
                 _ => Tab::Path,
             },
             p_start: 50.0,
@@ -56,12 +62,16 @@ impl Default for St {
             p_val: 50.0,
             p_speed: 0.0,
             sd_word: "00 40 00 00".into(),
+            sel_att: None,
+            seen: HashMap::new(),
+            flash: HashMap::new(),
+            state_read: None,
         }
     }
 }
 
 /// Префикс роли устройств (`bu` / `bz`) по списку GetDevices или роли платы.
-fn prefix(sh: &Shared) -> &'static str {
+pub(crate) fn prefix(sh: &Shared) -> &'static str {
     if sh.st.devices.iter().any(|d| d.id.starts_with("bz_")) {
         "bz"
     } else if sh.st.devices.iter().any(|d| d.id.starts_with("bu_")) {
@@ -75,7 +85,7 @@ fn has(sh: &Shared, id: &str) -> bool {
     sh.st.devices.iter().any(|d| d.id == id)
 }
 
-fn read(sh: &Shared, id: &str) {
+pub(crate) fn read(sh: &Shared, id: &str) {
     sh.job(Job::Command { device: id.to_string(), cmd: pb::CMD_READ, payload: None });
 }
 
@@ -106,11 +116,11 @@ fn known(sh: &Shared, id: &str) -> Option<f64> {
 
 pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     let p = sh.pal;
-    h1(
+    title(
         ui,
         &p,
         "Регулировка",
-        "Тракт, процесс и служебные функции блока — всё, что есть в протоколе UGCTL, кроме памяти. Каждая запись: READ до, WRITE, READ после — в журнал и в файл сеанса.",
+        "Тракт и процесс — всё, что есть в протоколе UGCTL, кроме памяти. Каждая запись: READ до, WRITE, READ после — в журнал справа (с откатом) и в файл сеанса. Значения, изменённые UGCTL через мост, обновляются сами.",
     );
     if !sh.connected() {
         if let Some(rc) = &sh.st.reconnect {
@@ -140,19 +150,12 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     }
     let allowed = sh.write_allowed();
     ui.horizontal(|ui| {
+        if let Some(i) = segments(ui, &p, &["Тракт", "Процесс"], st.tab as usize) {
+            st.tab = [Tab::Path, Tab::Process][i];
+        }
+        ui.add_space(12.0);
         ui.checkbox(&mut st.live, "применять сразу")
             .on_hover_text("±шаг и ползунок пишут в плату без кнопки «Записать»");
-        ui.separator();
-        ui.label("опрос наблюдения");
-        let mut ms = sh.cfg.watch_ms;
-        egui::ComboBox::from_id_salt("watchms").selected_text(format!("{} мс", ms)).show_ui(ui, |ui| {
-            for v in [200u64, 500, 1000, 2000, 5000] {
-                ui.selectable_value(&mut ms, v, format!("{v} мс"));
-            }
-        });
-        if ms != sh.cfg.watch_ms {
-            sh.act(Act::WatchMs(ms));
-        }
         ui.separator();
         if sh.connected() && !sh.st.link_virtual && sh.cfg.write_guard {
             if allowed {
@@ -177,43 +180,33 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         }
     });
     if sh.connected() && !allowed {
-        hint(ui, &p, "Запись на настоящую плату закрыта предохранителем: регуляторы только показывают значения.");
+        alert(
+            ui,
+            &p,
+            p.warn,
+            "Запись закрыта замком 🔒 — значения только показываются. Открыть: кнопка «Разрешить запись» выше.",
+        );
     }
     ui.add_space(6.0);
 
-    ui.horizontal(|ui| {
-        for (t, name, tip) in [
-            (Tab::Path, "Тракт", "аттенюаторы, ключи, коды ЛЗП/МВОК/МКВЧ/АЧХ, ПОМ/ПрОМ, генератор СД"),
-            (Tab::Process, "Процесс", "диапазон, значение, скорость, пуск / стоп"),
-            (Tab::Block, "Блок", "BLOCK_STATE, журнал событий, время, версия"),
-        ] {
-            if ui.selectable_label(st.tab == t, RichText::new(name).size(15.0).strong()).on_hover_text(tip).clicked() {
-                st.tab = t;
-            }
-        }
-    });
     ui.add_space(6.0);
     match st.tab {
-        Tab::Path => ui.columns(2, |c| {
-            watch_card(&mut c[0], sh, st);
-            c[0].add_space(8.0);
-            journal_card(&mut c[0], sh, allowed);
-            adjust_card(&mut c[1], sh, st, allowed);
-        }),
+        Tab::Path => {
+            path_map(ui, sh, st);
+            ui.add_space(8.0);
+            ui.columns(2, |c| {
+                adjust_card(&mut c[0], sh, st, allowed);
+                journal_card(&mut c[1], sh, allowed);
+            })
+        }
         Tab::Process => ui.columns(2, |c| {
             process_card(&mut c[0], sh, st, allowed);
-            watch_card(&mut c[1], sh, st);
-            c[1].add_space(8.0);
             journal_card(&mut c[1], sh, allowed);
-        }),
-        Tab::Block => ui.columns(2, |c| {
-            block_card(&mut c[0], sh, allowed);
-            events_card(&mut c[1], sh, allowed);
         }),
     }
 }
 
-fn watch_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
+pub(crate) fn watch_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     let p = sh.pal;
     card(ui, &p, "Наблюдение", |ui| {
         let ids: Vec<String> = sh.st.watch.iter().map(|w| w.id.clone()).collect();
@@ -295,8 +288,41 @@ fn watch_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     });
 }
 
-fn short(id: &str) -> &str {
+pub(crate) fn short(id: &str) -> &str {
     id.strip_prefix("bu_").or_else(|| id.strip_prefix("bz_")).unwrap_or(id)
+}
+
+/// Короткое человеческое имя устройства для плиток и переключателей (полный id — в подсказке).
+pub(crate) fn nice(id: &str) -> String {
+    let s = short(id);
+    let num = |pre: &str| s.strip_prefix(pre).map(|n| n.to_string());
+    if let Some(n) = num("temperature_sensor_") {
+        return format!("Температура {n}");
+    }
+    if let Some(n) = num("voltage_indicator_") {
+        return format!("Напряжение {n}");
+    }
+    if let Some(n) = num("rfswitch_s") {
+        return format!("S{n}");
+    }
+    if let Some(a) = s.strip_prefix("attenuator_") {
+        return match a {
+            "output" => "Выходной".into(),
+            "input" => "Входной".into(),
+            "msv" => "МСВ".into(),
+            "pom" => "ПОМ".into(),
+            "sd" => "СД".into(),
+            "correcting" => "Корректирующий".into(),
+            o => o.to_uppercase(),
+        };
+    }
+    match s {
+        "rf_amp_input_lna" => "МШУ входа".into(),
+        "rf_amp_diag" => "Усилитель диагн.".into(),
+        "fan_control" => "Вентилятор".into(),
+        "led_control" => "Светодиод".into(),
+        o => o.replace('_', " "),
+    }
 }
 
 fn range_text(w: &WatchItem) -> String {
@@ -313,7 +339,7 @@ fn range_text(w: &WatchItem) -> String {
 }
 
 /// Мини-график истории значения.
-fn spark(ui: &mut egui::Ui, p: &crate::theme::Pal, w: &WatchItem) {
+pub(crate) fn spark(ui: &mut egui::Ui, p: &crate::theme::Pal, w: &WatchItem) {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(170.0, 26.0), Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 4.0, p.panel3);
@@ -359,7 +385,7 @@ fn spark(ui: &mut egui::Ui, p: &crate::theme::Pal, w: &WatchItem) {
 
 fn adjust_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, allowed: bool) {
     let p = sh.pal;
-    card(ui, &p, "Аттенюаторы и ключи", |ui| {
+    card(ui, &p, "", |ui| {
         let atts: Vec<&str> =
             sh.st.devices.iter().map(|d| d.id.as_str()).filter(|id| catalog::kind_of(id) == Kind::Db).collect();
         let keys: Vec<&str> =
@@ -369,7 +395,10 @@ fn adjust_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, allowed: bool) {
             return;
         }
         let busy = sh.st.busy.is_some();
-        for id in atts {
+        if st.sel_att.as_ref().is_none_or(|s| !atts.contains(&s.as_str())) {
+            st.sel_att = atts.first().map(|s| s.to_string());
+        }
+        for id in atts.into_iter().filter(|id| st.sel_att.as_deref() == Some(*id)) {
             let (step, max, what) = catalog::att_spec(id);
             let cur = known(sh, id);
             if let Some(c) = cur {
@@ -385,7 +414,8 @@ fn adjust_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, allowed: bool) {
                 ui,
                 |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(short(id)).monospace().strong()).on_hover_text(format!("{id}\n{what}"));
+                        ui.label(RichText::new(format!("{} · {}", nice(id), short(id))).strong())
+                            .on_hover_text(format!("{id}\n{what}"));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let txt =
                                 cur.map(|c| format!("на плате {} дБ", fmt_value(c))).unwrap_or("на плате ?".into());
@@ -450,33 +480,6 @@ fn adjust_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, allowed: bool) {
                 adjust(sh, id, a as f64);
             }
             ui.add_space(4.0);
-        }
-        if !keys.is_empty() {
-            ui.add_space(4.0);
-            ui.label(RichText::new("Ключи и питание").strong().color(p.fg2));
-            egui::Grid::new("keys").num_columns(3).spacing([12.0, 4.0]).show(ui, |ui| {
-                for id in keys {
-                    let cur = known(sh, id).map(|v| v >= 0.5);
-                    ui.label(RichText::new(short(id)).monospace()).on_hover_text(id);
-                    let (t, c) = match cur {
-                        Some(true) => ("вкл", p.ok),
-                        Some(false) => ("выкл", p.muted),
-                        None => ("?", p.muted),
-                    };
-                    badge(ui, &p, t, c);
-                    ui.horizontal(|ui| {
-                        ui.add_enabled_ui(allowed && !busy, |ui| {
-                            if ui.selectable_label(cur == Some(true), "ВКЛ").clicked() {
-                                adjust(sh, id, 1.0);
-                            }
-                            if ui.selectable_label(cur == Some(false), "ВЫКЛ").clicked() {
-                                adjust(sh, id, 0.0);
-                            }
-                        });
-                    });
-                    ui.end_row();
-                }
-            });
         }
         let codes: Vec<&str> =
             sh.st.devices.iter().map(|d| d.id.as_str()).filter(|id| catalog::kind_of(id) == Kind::Code).collect();
@@ -797,7 +800,7 @@ fn process_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, allowed: bool) {
     });
 }
 
-fn block_status(sh: &Shared) -> Option<bi::BlockState> {
+pub(crate) fn block_status(sh: &Shared) -> Option<bi::BlockState> {
     let id = format!("{}_block_state", prefix(sh));
     sh.st
         .reads
@@ -807,7 +810,7 @@ fn block_status(sh: &Shared) -> Option<bi::BlockState> {
         .and_then(|d| bi::block_state(&d.body))
 }
 
-fn block_card(ui: &mut egui::Ui, sh: &Shared, allowed: bool) {
+pub(crate) fn block_card(ui: &mut egui::Ui, sh: &Shared, allowed: bool) {
     let p = sh.pal;
     let pre = prefix(sh);
     card(ui, &p, "Состояние блока (BLOCK_STATE)", |ui| {
@@ -911,7 +914,7 @@ fn block_card(ui: &mut egui::Ui, sh: &Shared, allowed: bool) {
     });
 }
 
-fn events_card(ui: &mut egui::Ui, sh: &Shared, allowed: bool) {
+pub(crate) fn events_card(ui: &mut egui::Ui, sh: &Shared, allowed: bool) {
     let p = sh.pal;
     let id = format!("{}_event_log", prefix(sh));
     card(ui, &p, "Журнал событий (EVENT_LOG)", |ui| {
@@ -959,5 +962,103 @@ fn events_card(ui: &mut egui::Ui, sh: &Shared, allowed: bool) {
                 ui.end_row();
             }
         });
+    });
+}
+
+/// Тракт плитками: аттенюаторы со шкалой (значение / максимум), ключи — переключателями.
+/// Щелчок по плитке открывает её регулятор ниже; плитка, которую только что поменял UGCTL, подсвечена.
+fn path_map(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
+    let p = sh.pal;
+    let ids = |k: Kind| -> Vec<String> {
+        sh.st.devices.iter().map(|d| d.id.clone()).filter(|id| catalog::kind_of(id) == k).collect()
+    };
+    let (atts, keys) = (ids(Kind::Db), ids(Kind::OnOff));
+    if atts.is_empty() && keys.is_empty() {
+        alert(ui, &p, p.muted, "Нет регулируемых устройств: подключитесь к плате на экране «Связь».");
+        return;
+    }
+    // кто поменял значение: если последняя запись по устройству пришла от UGCTL — подсветить
+    for id in atts.iter().chain(keys.iter()) {
+        if let Some(v) = known(sh, id) {
+            if st.seen.insert(id.clone(), v).is_some_and(|old| old != v) {
+                let by_ugctl = sh
+                    .st
+                    .txns
+                    .iter()
+                    .rev()
+                    .find(|t| t.what.ends_with(&format!(" {id}")) && t.what.contains("WRITE"))
+                    .is_some_and(|t| t.external);
+                if by_ugctl {
+                    st.flash.insert(id.clone(), std::time::Instant::now());
+                }
+            }
+        }
+    }
+    let flashing = |st: &St, id: &str| st.flash.get(id).is_some_and(|t| t.elapsed().as_secs_f32() < 3.0);
+    if st.flash.values().any(|t| t.elapsed().as_secs_f32() < 3.0) {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+    }
+    card(ui, &p, "", |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Аттенюаторы").strong().color(p.fg2));
+            info(ui, &p, "Шкала — доля от максимума аттенюатора. Щелчок — регулятор ниже. Оранжевая рамка — значение только что изменил UGCTL.");
+        });
+        ui.add_space(4.0);
+        let w = 168.0;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+            for id in &atts {
+                let (_, max, what) = catalog::att_spec(id);
+                let cur = known(sh, id);
+                let val = cur.map(|v| format!("{} дБ", fmt_value(v))).unwrap_or("—".into());
+                let sel = st.sel_att.as_deref() == Some(id.as_str());
+                let c = if flashing(st, id) { p.warn } else { p.accent };
+                let r =
+                    tile(ui, &p, w, short(id), &val, cur.map(|v| (v / max as f64) as f32), c, sel || flashing(st, id))
+                        .on_hover_text(format!("{id}\n{what}\nмаксимум {} дБ", fmt_value(max as f64)));
+                if r.clicked() {
+                    st.sel_att = Some(id.clone());
+                }
+            }
+        });
+        if !keys.is_empty() {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Ключи и питание").strong().color(p.fg2));
+                info(ui, &p, "Щелчок переключает (READ до, WRITE, READ после). Серый — неизвестно, прочитайте.");
+            });
+            ui.add_space(2.0);
+            let allowed = sh.write_allowed() && sh.st.busy.is_none();
+            ui.horizontal_wrapped(|ui| {
+                for id in &keys {
+                    let cur = known(sh, id).map(|v| v >= 0.5);
+                    let c = match cur {
+                        Some(true) => p.ok,
+                        Some(false) => p.muted,
+                        None => p.line2,
+                    };
+                    let c = if flashing(st, id) { p.warn } else { c };
+                    let txt = format!("{}  {}", if cur == Some(true) { "●" } else { "○" }, nice(id));
+                    let b = egui::Button::new(RichText::new(txt).color(if cur == Some(true) { p.fg } else { p.fg2 }))
+                        .fill(crate::theme::mix(c, 16.0, p.panel))
+                        .stroke(Stroke::new(1.0_f32, c))
+                        .corner_radius(12);
+                    let r = ui.add_enabled(allowed, b).on_hover_text(format!(
+                        "{id}: {}",
+                        match cur {
+                            Some(true) => "вкл",
+                            Some(false) => "выкл",
+                            None => "неизвестно",
+                        }
+                    ));
+                    if r.clicked() {
+                        adjust(sh, id, if cur == Some(true) { 0.0 } else { 1.0 });
+                    }
+                    if r.secondary_clicked() {
+                        read(sh, id);
+                    }
+                }
+            });
+        }
     });
 }

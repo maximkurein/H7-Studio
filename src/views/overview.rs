@@ -1,116 +1,444 @@
-//! Обзор: подключение (плата / виртуальная плата), лог, SWD и главное о плате.
+//! «Связь»: схема UGCTL → H7 Studio → плата с живыми значениями; щелчок по узлу схемы
+//! открывает его настройки. Пояснения — в ⓘ, справка «С чего начать» — только пока ничего не подключено.
 
 use crate::app::{Act, Shared, View};
 use crate::core::catalog::Role;
 use crate::core::editor;
 use crate::core::vboard::{self, Pg14};
+use crate::kit::*;
+use crate::theme::mix;
 use crate::widgets::*;
 use crate::worker::Job;
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, Stroke};
 
-pub fn show(ui: &mut egui::Ui, sh: &Shared) {
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum Sel {
+    Ugctl,
+    Studio,
+    #[default]
+    Board,
+}
+
+#[derive(Default)]
+pub struct St {
+    sel: Sel,
+}
+
+pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     let p = sh.pal;
-    let fw_dir = editor::resolve_fw_dir(&sh.cfg);
-    h1(ui, &p, "Обзор", "Плата по Ethernet (nanopb-TCP), лог по ST-Link VCP, отладка по SWD. Без железа — виртуальная плата на коде прошивки.");
-    ui.columns(3, |c| {
-        card(&mut c[0], &p, "Настоящая плата", |ui| {
-            para(ui, &p, "Windows / Mac: Ethernet вручную 192.168.1.10 / 255.255.255.0. Адрес задаёт перемычка PG14.");
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if primary(ui, &p, "⌕ Найти плату")
-                    .on_hover_text("Опросить адреса БУ, БЗ и UNDEFINED сразу и подключиться к той, что ответила")
+    title(
+        ui,
+        &p,
+        "Связь",
+        "Плата — по Ethernet (nanopb-TCP), лог — по ST-Link VCP (USART3), отладка — по SWD. Без железа — виртуальная плата на коде прошивки. UGCTL подключается к студии вместо UGCTL Server Node.",
+    );
+    card(ui, &p, "", |ui| {
+        pipeline(ui, sh, &mut st.sel);
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if primary(ui, &p, "⌕ Найти плату")
+                .on_hover_text("Опросить адреса БУ, БЗ и UNDEFINED сразу и подключиться к ответившей")
+                .clicked()
+            {
+                sh.discover();
+            }
+            if vboard::AVAILABLE
+                && !sh.st.link_virtual
+                && ui
+                    .button("▶ Виртуальная плата")
+                    .on_hover_text("Тот же код прошивки внутри студии — без железа")
                     .clicked()
-                {
-                    sh.discover();
+            {
+                sh.connect_virtual();
+            }
+            if sh.connected() {
+                if ui.button("⟳ Статус").on_hover_text("GetBlockStatus").clicked() {
+                    sh.job(Job::Status);
                 }
-                let mut rc = sh.cfg.auto_reconnect;
-                if ui
-                    .checkbox(&mut rc, "переподключаться сама")
-                    .on_hover_text("После сброса, перепрошивки или выдернутого кабеля студия ждёт плату и подключается снова")
-                    .changed()
-                {
-                    let mut c = sh.cfg.clone();
-                    c.auto_reconnect = rc;
-                    sh.act(Act::SaveCfg(Box::new(c)));
+                if ui.button("Отключиться").clicked() {
+                    sh.job(Job::Disconnect);
+                }
+            }
+            if let Some(rc) = &sh.st.reconnect {
+                ui.spinner();
+                ui.label(RichText::new(format!("жду плату {} · попытка {}", rc.addr, rc.attempts + 1)).color(p.warn));
+            }
+        });
+    });
+    alerts(ui, sh);
+    ui.add_space(8.0);
+    if let Some(i) = segments(ui, &p, &["UGCTL", "Студия", "Плата"], st.sel as usize) {
+        st.sel = [Sel::Ugctl, Sel::Studio, Sel::Board][i];
+    }
+    ui.add_space(6.0);
+    match st.sel {
+        Sel::Board => board_panel(ui, sh),
+        Sel::Ugctl => bridge_panel(ui, sh),
+        Sel::Studio => studio_panel(ui, sh),
+    }
+    if !sh.connected() && sh.st.reconnect.is_none() {
+        ui.add_space(10.0);
+        first_steps(ui, sh);
+    }
+}
+
+/// Схема связи: три узла и два канала. Узлы кликабельны.
+fn pipeline(ui: &mut egui::Ui, sh: &Shared, sel: &mut Sel) {
+    let p = sh.pal;
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 118.0), Sense::hover());
+    let nw = (w * 0.24).clamp(150.0, 260.0);
+    let gap = (w - 3.0 * nw) / 2.0;
+    let node =
+        |i: usize| egui::Rect::from_min_size(rect.min + egui::vec2(i as f32 * (nw + gap), 10.0), egui::vec2(nw, 96.0));
+
+    // состояние узлов
+    let (ug_c, ug_1, ug_2) = match (&sh.st.bridge, &sh.st.bridge_err) {
+        (Some(_), _) => (
+            p.ok,
+            format!(":{} · :{}", sh.cfg.bridge_port_bu, sh.cfg.bridge_port_bz),
+            format!("{} запросов", sh.st.bridge_n),
+        ),
+        (None, Some(_)) => (p.err, "порт занят".into(), "мост не запущен".into()),
+        _ => (p.muted, "мост выключен".into(), "щёлкните, чтобы включить".into()),
+    };
+    let allowed = sh.write_allowed();
+    let st_1 = if !sh.connected() {
+        "нет платы".to_string()
+    } else if allowed {
+        "запись открыта".into()
+    } else {
+        "запись закрыта 🔒".into()
+    };
+    let st_2 = if sh.st.compare && sh.connected() && !sh.st.link_virtual {
+        format!("сверка: {} / ≠ {}", sh.st.compare_n.0, sh.st.compare_n.1)
+    } else if let Some(d) = &sh.st.session_dir {
+        format!("сеанс {}", d.rsplit(['/', '\\']).next().unwrap_or(""))
+    } else {
+        "запись сеанса выкл".into()
+    };
+    let role = sh.st.board_role().map(|r| r.name()).unwrap_or("?");
+    let (bd_c, bd_t, bd_1, bd_2) = match (&sh.st.link, sh.st.link_virtual) {
+        (Some(a), virt) => (
+            if sh.st.status.as_ref().is_some_and(|s| s.connected) { p.ok } else { p.warn },
+            format!("{} · {role}", if virt { "Виртуальная" } else { "Плата" }),
+            a.clone(),
+            sh.st.status.as_ref().map(|s| s.status_message.clone()).unwrap_or_default(),
+        ),
+        (None, _) if sh.st.reconnect.is_some() => (p.warn, "Плата".into(), "переподключаюсь…".into(), String::new()),
+        (None, _) => (
+            if sh.st.net_hint.is_some() || sh.st.status_err.is_some() { p.err } else { p.muted },
+            "Плата".into(),
+            "не подключена".into(),
+            "«Найти плату» или виртуальная".into(),
+        ),
+    };
+
+    // каналы
+    let painter = ui.painter_at(rect);
+    let t = ui.input(|i| i.time) as f32;
+    let link = |a: egui::Rect, b: egui::Rect, c: Color32, live: bool, label: &str| {
+        let y = a.center().y;
+        let (x0, x1) = (a.right() + 4.0, b.left() - 6.0);
+        if live {
+            painter.line_segment([egui::pos2(x0, y), egui::pos2(x1, y)], Stroke::new(2.0_f32, mix(c, 70.0, p.panel)));
+            let f = (t * 0.6).fract();
+            painter.circle_filled(egui::pos2(x0 + (x1 - x0) * f, y), 3.5, c);
+        } else {
+            let mut x = x0;
+            while x < x1 {
+                painter
+                    .line_segment([egui::pos2(x, y), egui::pos2((x + 6.0).min(x1), y)], Stroke::new(1.5_f32, p.line2));
+                x += 11.0;
+            }
+        }
+        painter.add(egui::Shape::convex_polygon(
+            vec![egui::pos2(x1 + 6.0, y), egui::pos2(x1 - 3.0, y - 5.0), egui::pos2(x1 - 3.0, y + 5.0)],
+            if live { c } else { p.line2 },
+            Stroke::NONE,
+        ));
+        painter.text(
+            egui::pos2((x0 + x1) / 2.0, y - 12.0),
+            egui::Align2::CENTER_BOTTOM,
+            label,
+            egui::FontId::proportional(11.5),
+            p.muted,
+        );
+    };
+    let ms = sh.st.link_q.last_ms;
+    link(node(0), node(1), ug_c, sh.st.bridge.is_some(), "gRPC");
+    link(
+        node(1),
+        node(2),
+        bd_c,
+        sh.st.link.is_some(),
+        &if sh.st.link.is_some() { format!("nanopb-TCP · {ms:.1} мс") } else { "nanopb-TCP".into() },
+    );
+    if sh.st.link.is_some() || sh.st.bridge.is_some() {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
+    }
+
+    // узлы
+    let nodes = [
+        (
+            Sel::Ugctl,
+            "UGCTL",
+            ug_c,
+            ug_1,
+            ug_2,
+            "Мост для UGCTL: студия отвечает UGCTL по gRPC вместо UGCTL Server Node",
+        ),
+        (
+            Sel::Studio,
+            "H7 Studio",
+            p.accent,
+            st_1,
+            st_2,
+            "Замок записи, сверка с виртуальной платой, запись сеанса, лог и SWD",
+        ),
+        (Sel::Board, bd_t.as_str(), bd_c, bd_1, bd_2, "Плата: роль, перемычка, статус, адреса"),
+    ];
+    for (i, (s, name, c, l1, l2, tip)) in nodes.into_iter().enumerate() {
+        let r = node(i);
+        let resp = ui
+            .interact(r, ui.id().with(("pipe", i)), Sense::click())
+            .on_hover_text(tip)
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let on = *sel == s;
+        painter.rect(
+            r,
+            CornerRadius::same(12),
+            mix(c, if on { 20.0 } else { 10.0 }, p.panel),
+            Stroke::new(
+                if on || resp.hovered() { 2.0_f32 } else { 1.0 },
+                mix(c, if on { 100.0 } else { 55.0 }, p.panel),
+            ),
+            egui::StrokeKind::Inside,
+        );
+        painter.circle_filled(r.left_top() + egui::vec2(16.0, 20.0), 4.5, c);
+        painter.text(
+            r.left_top() + egui::vec2(28.0, 20.0),
+            egui::Align2::LEFT_CENTER,
+            name,
+            egui::FontId::proportional(15.0),
+            p.fg,
+        );
+        let clip = |s: &str| {
+            if s.chars().count() > 34 {
+                format!("{}…", s.chars().take(33).collect::<String>())
+            } else {
+                s.to_string()
+            }
+        };
+        painter.text(
+            r.left_top() + egui::vec2(16.0, 46.0),
+            egui::Align2::LEFT_CENTER,
+            clip(&l1),
+            egui::FontId::monospace(12.0),
+            p.fg2,
+        );
+        painter.text(
+            r.left_top() + egui::vec2(16.0, 68.0),
+            egui::Align2::LEFT_CENTER,
+            clip(&l2),
+            egui::FontId::proportional(12.0),
+            p.muted,
+        );
+        if resp.clicked() {
+            *sel = s;
+        }
+    }
+}
+
+/// Проблемы связи — сверху, с кнопкой, которая их решает.
+fn alerts(ui: &mut egui::Ui, sh: &Shared) {
+    let p = sh.pal;
+    if let Some(h) = &sh.st.net_hint {
+        ui.add_space(6.0);
+        alert(ui, &p, p.warn, h);
+    }
+    if let Some(block) = &sh.st.board_busy_node {
+        let role = if block == "BZ" { Role::Bz } else { Role::Bu };
+        if ui
+            .button(
+                RichText::new(format!("⏏ Освободить плату: остановить {} в UGCTL Server Node", role.name()))
+                    .color(p.warn),
+            )
+            .on_hover_text(
+                "Блок узла закроет соединение с платой, студия подключится. UGCTL можно пустить через мост студии.",
+            )
+            .clicked()
+        {
+            sh.job(Job::ReleaseFromNode(block.clone(), role, sh.cfg.addr(role).to_string()));
+        }
+    }
+    if let Some(e) = &sh.st.bridge_err {
+        ui.add_space(6.0);
+        alert(ui, &p, p.err, &format!("Мост для UGCTL: {e}"));
+        if sh.st.bridge_node_busy
+            && ui.button(RichText::new("■ Остановить блоки узла и включить мост").color(p.warn)).clicked()
+        {
+            let (ip, ports) = sh.cfg.bridge_spec();
+            sh.job(Job::BridgeTakeOver(ip, ports));
+        }
+    }
+}
+
+fn save(sh: &Shared, f: impl FnOnce(&mut crate::core::config::Config)) {
+    let mut c = sh.cfg.clone();
+    f(&mut c);
+    sh.act(Act::SaveCfg(Box::new(c)));
+}
+
+fn board_panel(ui: &mut egui::Ui, sh: &Shared) {
+    let p = sh.pal;
+    ui.columns(2, |c| {
+        card(&mut c[0], &p, "Плата сейчас", |ui| {
+            let Some(s) = &sh.st.status else {
+                let msg = sh.st.status_err.clone().unwrap_or_else(|| "не подключена".into());
+                ui.label(RichText::new(msg).color(p.muted));
+                return;
+            };
+            ui.horizontal_wrapped(|ui| {
+                let role = sh.st.param("board_role").unwrap_or("—");
+                badge(ui, &p, &format!("роль {role}"), p.accent);
+                let jumper_ok = sh.st.param("board_jumper_state") == Some("ok");
+                badge(ui, &p, &format!("перемычка {}", sh.st.param("board_jumper").unwrap_or("—")), if jumper_ok { p.ok } else { p.warn });
+                badge(ui, &p, &format!("{} устройств", sh.st.devices.len()), p.muted);
+                if let Some(l) = &s.link_stats {
+                    let bad = l.crc_errors + l.frame_errors;
+                    badge(ui, &p, &format!("кадров {} · ошибок {bad}", l.frames_ok), if bad > 0 { p.warn } else { p.ok });
                 }
             });
-            if let Some(h) = &sh.st.net_hint {
-                ui.add(egui::Label::new(RichText::new(h).small().color(p.warn)).wrap());
-            }
-            if let Some(block) = &sh.st.board_busy_node {
-                let role = match block.as_str() {
-                    "BZ" => Role::Bz,
-                    _ => Role::Bu,
-                };
-                if ui
-                    .button(RichText::new(format!("⏏ Освободить плату: остановить {} в узле и подключиться", role.name())).color(p.warn))
-                    .on_hover_text("Блок узла закроет соединение с платой; UGCTL на это время потеряет этот блок. Запустить обратно — в карточке узла.")
-                    .clicked()
-                {
-                    sh.job(Job::ReleaseFromNode(block.clone(), role, sh.cfg.addr(role).to_string()));
-                }
-            }
-            if vboard::AVAILABLE {
-                let mut cmp = sh.cfg.compare_virtual;
-                if ui
-                    .checkbox(&mut cmp, "сверять ответы с виртуальной платой")
-                    .on_hover_text("Каждый запрос к настоящей плате параллельно исполняет тот же код прошивки в студии; расхождения статуса и read_data помечаются в «Обмене» (≠ вирт.), как --compare у ugctl-node. Аптайм, время, датчики не сверяются.")
-                    .changed()
-                {
-                    let mut c = sh.cfg.clone();
-                    c.compare_virtual = cmp;
-                    sh.act(Act::SaveCfg(Box::new(c)));
-                }
-                if sh.st.compare && !sh.st.link_virtual && sh.st.link.is_some() {
-                    let (n, bad) = sh.st.compare_n;
-                    if sh.st.vboard.is_some() {
-                        hint(ui, &p, "Сверка на паузе: остановите сервер виртуальной платы — у них общее ядро прошивки.");
-                    } else {
-                        ui.label(
-                            RichText::new(format!("сверено {n}, расхождений {bad}"))
-                                .small()
-                                .color(if bad > 0 { p.err } else { p.muted }),
-                        );
-                    }
-                }
-            }
-            if sh.st.link.is_some() && !sh.st.link_virtual && ui.button("Отключиться").clicked() {
-                sh.job(Job::Disconnect);
-            }
             ui.add_space(4.0);
+            ui.label(RichText::new(&s.status_message).monospace().color(p.fg));
+            egui::CollapsingHeader::new(RichText::new("Подробнее").color(p.fg2)).id_salt("bp_more").show(ui, |ui| {
+                egui::Grid::new("st").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
+                    kv(ui, &p, "Роль прошлого запуска", sh.st.param("board_role_last").unwrap_or("—"));
+                    kv(ui, &p, "Перемычка", sh.st.param("board_jumper_state").unwrap_or("—"));
+                    kv(ui, &p, "block_type", format!("{} ({})", s.block_type, crate::core::pb::block_name(s.block_type)));
+                    if let Some(l) = &s.link_stats {
+                        kv(ui, &p, "LinkStats", format!("ok {} · CRC {} · кадр {} · {}", l.frames_ok, l.crc_errors, l.frame_errors, l.source));
+                    }
+                    let q = &sh.st.link_q;
+                    kv(ui, &p, "Время ответа", format!("{:.1} мс, ср. {:.1}, макс {:.1}", q.last_ms, q.avg_ms, q.max_ms));
+                    let mut keys: Vec<_> = s.parameters.iter().filter(|(k, _)| !k.starts_with("board_")).collect();
+                    keys.sort();
+                    for (k, v) in keys {
+                        kv(ui, &p, k, v.as_str());
+                    }
+                });
+            });
+        });
+        card(&mut c[1], &p, "Подключиться по адресу", |ui| {
             for r in Role::ALL {
                 ui.horizontal(|ui| {
-                    if ui.button(format!("Подключить {}", r.name())).clicked() {
+                    if ui.add_sized([150.0, 24.0], egui::Button::new(format!("Подключить {}", r.name()))).clicked() {
                         sh.connect_real(r);
                     }
                     ui.label(RichText::new(sh.cfg.addr(r)).monospace().color(p.fg2));
                 });
             }
+            ui.horizontal(|ui| {
+                let mut rc = sh.cfg.auto_reconnect;
+                if ui.checkbox(&mut rc, "переподключаться сама").changed() {
+                    save(sh, |c| c.auto_reconnect = rc);
+                }
+                info(ui, &p, "После сброса, перепрошивки или выдернутого кабеля студия ждёт плату и подключается снова.\n\nСетевая карта ПК: вручную 192.168.1.10 / 255.255.255.0. Адрес платы задаёт перемычка PG14: БУ .50, БЗ .51, UNDEFINED .59. Адреса меняются в Настройках.");
+            });
         });
-        card(&mut c[1], &p, "Виртуальная плата", |ui| {
+    });
+}
+
+fn bridge_panel(ui: &mut egui::Ui, sh: &Shared) {
+    let p = sh.pal;
+    card(ui, &p, "", |ui| {
+        ui.horizontal(|ui| {
+            let mut on = sh.cfg.bridge_on;
+            if ui.checkbox(&mut on, RichText::new("Мост для UGCTL").strong().size(15.0)).changed() {
+                save(sh, |c| c.bridge_on = on);
+            }
+            info(
+                ui,
+                &p,
+                "В регулировке студия сама отвечает UGCTL по gRPC на портах узла (50051 БУ, 50052 БЗ) и передаёт команды в своё соединение с платой. В UGCTL ничего менять не нужно. Рабочий режим — как раньше: UGCTL → узел → плата.",
+            );
+            match &sh.st.bridge {
+                Some(d) => {
+                    badge(ui, &p, "работает", p.ok);
+                    ui.label(RichText::new(d).monospace().small().color(p.fg2));
+                }
+                None if sh.st.bridge_err.is_some() => badge(ui, &p, "не запущен", p.err),
+                None => badge(ui, &p, "выключен", p.muted),
+            }
+        });
+        ui.horizontal(|ui| {
+            let mut lan = sh.cfg.bridge_lan;
+            if ui
+                .checkbox(&mut lan, "UGCTL на другом ПК")
+                .on_hover_text("Слушать 0.0.0.0 вместо 127.0.0.1. Без TLS и пароля, как у узла.")
+                .changed()
+            {
+                save(sh, |c| c.bridge_lan = lan);
+            }
+            let mut ro = sh.cfg.bridge_read_only;
+            if ui
+                .checkbox(&mut ro, "UGCTL только читает")
+                .on_hover_text("WRITE / INIT / PARAM от UGCTL отклоняются, READ проходит")
+                .changed()
+            {
+                save(sh, |c| c.bridge_read_only = ro);
+            }
+        });
+        if sh.st.bridge.is_some() {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let (t, c) = match (&sh.st.link, sh.st.link_virtual) {
+                    (Some(a), true) => (format!("→ виртуальная плата {a}"), p.ok),
+                    (Some(a), false) => (format!("→ плата {a}"), p.ok),
+                    (None, _) => ("→ платы нет: UGCTL получит «нет связи»".into(), p.warn),
+                };
+                badge(ui, &p, &t, c);
+                let (wt, wc) = if sh.st.bridge_writes {
+                    ("запись разрешена", p.ok)
+                } else if sh.cfg.bridge_read_only {
+                    ("только чтение", p.warn)
+                } else {
+                    ("запись закрыта замком 🔒", p.warn)
+                };
+                badge(ui, &p, wt, wc);
+                badge(ui, &p, &format!("{} запросов", sh.st.bridge_n), p.muted);
+                if let Some(peer) = &sh.st.bridge_peer {
+                    badge(ui, &p, &format!("от {peer}"), p.muted);
+                }
+                if ui.small_button("в журнал →").clicked() {
+                    sh.act(Act::Go(View::Exchange));
+                }
+            });
+        }
+    });
+}
+
+fn studio_panel(ui: &mut egui::Ui, sh: &Shared) {
+    let p = sh.pal;
+    let fw_dir = editor::resolve_fw_dir(&sh.cfg);
+    ui.columns(2, |c| {
+        card(&mut c[0], &p, "Виртуальная плата", |ui| {
             if !vboard::AVAILABLE {
-                ui.label(RichText::new("Студия собрана без исходников прошивки (H7_FW_DIR). См. BUILD.md.").color(p.warn));
+                ui.label(RichText::new("Студия собрана без исходников прошивки (H7_FW_DIR).").color(p.warn));
                 return;
             }
-            para(ui, &p, "Тот же код app/ прошивки, что на плате, поверх модели HAL. Слушает 127.0.0.1 — к ней подключается и ugctl-node.");
-            if let Some(dir) = fw_dir.as_deref() {
-                hint(ui, &p, &format!("прошивка: {}", dir.display()));
-            } else if let Some(dir) = vboard::fw_dir() {
-                hint(ui, &p, &format!("прошивка: {dir}"));
-            }
-            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 for pg in [Pg14::Low, Pg14::High, Pg14::Bounce] {
                     let sel = sh.cfg.vboard_pg14 == pg;
                     if ui.selectable_label(sel, pg.label()).clicked() && !sel {
-                        let mut c = sh.cfg.clone();
-                        c.vboard_pg14 = pg;
-                        sh.act(Act::SaveCfg(Box::new(c)));
+                        save(sh, |c| c.vboard_pg14 = pg);
                         if sh.st.vboard.is_some() {
                             sh.job(Job::VReset(pg));
                         }
                     }
                 }
+                info(ui, &p, "Тот же код app/ прошивки, что на плате, поверх модели HAL. Слушает 127.0.0.1 — к ней может подключиться и ugctl-node.");
             });
             ui.horizontal_wrapped(|ui| {
                 if sh.st.vboard.is_none() {
@@ -121,22 +449,22 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared) {
                     if !sh.st.link_virtual && ui.button("Подключиться к ней").clicked() {
                         sh.connect_virtual();
                     }
-                    if ui.button("⟲ Перезапуск").on_hover_text("как кнопка RESET: роль читается заново").clicked() {
+                    if ui.button("⟲ Перезапуск").on_hover_text("как RESET: роль читается заново").clicked() {
                         sh.job(Job::VReset(sh.cfg.vboard_pg14));
                     }
-                    if ui.button("■ Остановить").clicked() {
+                    if ui.button("■ Стоп").clicked() {
                         sh.job(Job::VStop);
                     }
                 }
                 if let Some(root) = &fw_dir {
                     if ui
-                        .add_enabled(sh.st.busy.is_none(), egui::Button::new("⟳ Пересобрать из кода"))
-                        .on_hover_text("Перекомпилировать app/*.c и горячо обновить виртуальную плату без перезапуска студии")
+                        .add_enabled(sh.st.busy.is_none(), egui::Button::new("⟳ Пересобрать"))
+                        .on_hover_text(format!("Перекомпилировать app/*.c из {} и горячо обновить виртуальную плату", root.display()))
                         .clicked()
                     {
                         sh.job(Job::VRebuild(root.clone(), sh.cfg.vboard_pg14));
                     }
-                    if ui.button("Zed").on_hover_text("Открыть папку прошивки в Zed").clicked() {
+                    if ui.button("Zed").clicked() {
                         sh.act(Act::OpenDirZed(root.clone()));
                     }
                 }
@@ -144,205 +472,76 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared) {
             if let Some(msg) = &sh.st.vboard_last_build {
                 badge(ui, &p, msg, p.ok);
             }
-            if let Some((port, _)) = sh.st.vboard {
-                hint(ui, &p, &format!("ugctl-node backend BU stm32 127.0.0.1:{port} --compare"));
-            }
         });
-        card(&mut c[2], &p, "Лог и SWD", |ui| {
+        card(&mut c[1], &p, "Студия", |ui| {
+            if vboard::AVAILABLE {
+                ui.horizontal(|ui| {
+                    let mut cmp = sh.cfg.compare_virtual;
+                    if ui.checkbox(&mut cmp, "сверять ответы с виртуальной платой").changed() {
+                        save(sh, |c| c.compare_virtual = cmp);
+                    }
+                    info(ui, &p, "Каждый запрос к настоящей плате параллельно исполняет код прошивки в студии; расхождения помечаются в журнале «≠ вирт.». Аптайм, время, датчики не сверяются.");
+                    if sh.st.compare && sh.st.vboard.is_some() && !sh.st.link_virtual {
+                        badge(ui, &p, "пауза: запущена виртуальная", p.warn);
+                    }
+                });
+            }
             ui.horizontal(|ui| {
-                ui.label("USART3:");
+                ui.label("USART3");
                 if let Some(lp) = &sh.st.log_port {
-                    ui.label(RichText::new(lp).monospace());
-                    if ui.button("✕").clicked() {
+                    badge(ui, &p, lp, p.ok);
+                    if ui.small_button("✕").clicked() {
                         sh.job(Job::LogClose);
                     }
                 } else {
                     egui::ComboBox::from_id_salt("logport").selected_text("выбрать порт").show_ui(ui, |ui| {
                         for port in &sh.ports {
                             if ui.selectable_label(false, format!("{}  {}", port.name, port.desc)).clicked() {
-                                let mut c = sh.cfg.clone();
-                                c.log_port = port.name.clone();
-                                sh.act(Act::SaveCfg(Box::new(c)));
-                                sh.job(Job::LogOpen(port.name.clone()));
+                                let name = port.name.clone();
+                                save(sh, |c| c.log_port = name.clone());
+                                sh.job(Job::LogOpen(name));
                             }
                         }
                     });
-                    if ui.button("⟳").on_hover_text("обновить список портов").clicked() {
+                    if ui.small_button("⟳").on_hover_text("обновить список портов").clicked() {
                         sh.act(Act::RefreshPorts);
                     }
                 }
             });
             ui.horizontal(|ui| {
-                ui.label("SWD:");
+                ui.label("SWD");
                 if sh.st.swd.is_some() {
-                    if ui.button("Открыть экран SWD").clicked() {
+                    if ui.button("открыть").clicked() {
                         sh.act(Act::Go(View::Swd));
                     }
-                } else if ui.button("Подключить (OpenOCD, stm32h7x)").clicked() {
+                } else if ui.button("Подключить").on_hover_text("OpenOCD, stm32h7x").clicked() {
                     sh.job(Job::SwdStart(sh.cfg.ocd.clone()));
                 }
             });
         });
     });
-    ui.add_space(10.0);
-    ui.columns(2, |c| {
-        card(&mut c[0], &p, "Плата сейчас", |ui| {
-            if sh.connected() {
-                ui.horizontal(|ui| {
-                    if ui.button("⟳ GetBlockStatus").clicked() {
-                        sh.job(Job::Status);
-                    }
-                    if ui.button("Отключиться").clicked() {
-                        sh.job(Job::Disconnect);
-                    }
-                });
-            }
-            let Some(s) = &sh.st.status else {
-                let msg = sh.st.status_err.clone().unwrap_or_else(|| "не подключено".into());
-                ui.label(RichText::new(msg).color(p.muted));
-                return;
-            };
-            egui::Grid::new("st").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
-                kv(ui, &p, "Роль", sh.st.param("board_role").unwrap_or("—"));
-                kv(
-                    ui,
-                    &p,
-                    "Перемычка",
-                    format!(
-                        "{} · {}",
-                        sh.st.param("board_jumper").unwrap_or("—"),
-                        sh.st.param("board_jumper_state").unwrap_or("—")
-                    ),
-                );
-                kv(ui, &p, "Роль прошлого запуска", sh.st.param("board_role_last").unwrap_or("—"));
-                kv(ui, &p, "block_type", format!("{} ({})", s.block_type, crate::core::pb::block_name(s.block_type)));
-                kv(ui, &p, "Статус", &s.status_message);
-                if let Some(l) = &s.link_stats {
-                    kv(
-                        ui,
-                        &p,
-                        "LinkStats",
-                        format!("ok {} · CRC {} · кадр {} · {}", l.frames_ok, l.crc_errors, l.frame_errors, l.source),
-                    );
-                }
-                kv(ui, &p, "Устройств", sh.st.devices.len().to_string());
-            });
-            let mut keys: Vec<_> = s.parameters.iter().filter(|(k, _)| !k.starts_with("board_")).collect();
-            keys.sort();
-            if !keys.is_empty() {
-                ui.add_space(4.0);
-                egui::CollapsingHeader::new("Остальные параметры").show(ui, |ui| {
-                    egui::Grid::new("par").num_columns(2).show(ui, |ui| {
-                        for (k, v) in keys {
-                            kv(ui, &p, k, v.as_str());
-                        }
-                    });
-                });
-            }
-        });
-        bridge_card(&mut c[1], sh);
-        c[1].add_space(8.0);
-        card(&mut c[1], &p, "С чего начать", |ui| {
-            let steps = [
-                ("1", "Без железа: «Виртуальная плата → Запустить», затем «Проверки → Запустить»."),
-                ("2", "Голая NUCLEO: прошить, открыть лог USART3, проверить роль по PG14 (экран «Роль»)."),
-                ("3", "Кабель Ethernet: «Подключить БУ», «Проверки». Затем перемычка → БЗ, RESET, «Подключить БЗ»."),
-                ("4", "Плата A2 в блоке: «Устройства» — READ датчиков, затем WRITE по одной подсистеме с прибором."),
-                ("5", "Если что-то не так: «Обмен» (байты), «Шины» (что выставлено), «SWD» (причина сброса, PG14)."),
-            ];
-            for (n, s) in steps {
-                ui.horizontal_wrapped(|ui| {
-                    badge(ui, &p, n, p.accent);
-                    ui.label(RichText::new(s).color(p.fg2));
-                });
-            }
-            hint(ui, &p, "Подробно — START.md в репозитории прошивки H743ZI2.");
-        });
-    });
 }
 
-/// Мост для UGCTL: студия вместо UGCTL Server Node в режиме регулировки.
-fn bridge_card(ui: &mut egui::Ui, sh: &Shared) {
+/// Справка для первого запуска — короткими шагами, только пока ничего не подключено.
+fn first_steps(ui: &mut egui::Ui, sh: &Shared) {
     let p = sh.pal;
-    card(ui, &p, "UGCTL через H7 Studio (без узла)", |ui| {
-        para(
-            ui,
-            &p,
-            "В регулировке студия сама отвечает UGCTL по gRPC на портах узла и передаёт команды в своё соединение с платой. В UGCTL ничего менять не нужно. Рабочий режим — как раньше: UGCTL → узел → плата.",
-        );
-        let mut c = sh.cfg.clone();
-        let mut changed = false;
-        ui.horizontal(|ui| {
-            changed |= ui.checkbox(&mut c.bridge_on, RichText::new("мост для UGCTL").strong()).changed();
-            match &sh.st.bridge {
-                Some(d) => {
-                    badge(ui, &p, "работает", p.ok);
-                    ui.label(RichText::new(d).monospace().small().color(p.fg2));
-                }
-                None if sh.st.bridge_err.is_some() => badge(ui, &p, "не запущен", p.err),
-                None => badge(ui, &p, "выключен", p.muted),
-            }
-        });
-        if let Some(e) = &sh.st.bridge_err {
-            ui.add(egui::Label::new(RichText::new(e).small().color(p.warn)).wrap());
-            if sh.st.bridge_node_busy
-                && ui
-                    .button(RichText::new("■ Остановить блоки UGCTL Server Node и включить мост").color(p.warn))
-                    .on_hover_text("Узел освободит порты 50051/50052 и плату. Запустить узел обратно — в его окне или `ugctl-node`.")
-                    .clicked()
-            {
-                let (ip, ports) = sh.cfg.bridge_spec();
-                sh.job(Job::BridgeTakeOver(ip, ports));
-            }
-        }
-        ui.horizontal(|ui| {
-            changed |= ui
-                .checkbox(&mut c.bridge_lan, "UGCTL на другом ПК (слушать все сети)")
-                .on_hover_text("0.0.0.0 вместо 127.0.0.1. Без TLS и пароля, как у узла: держите сеть закрытой.")
-                .changed();
-            changed |= ui
-                .checkbox(&mut c.bridge_read_only, "UGCTL только читает")
-                .on_hover_text("WRITE / INIT / PARAM от UGCTL отклоняются, READ проходит")
-                .changed();
-        });
-        if changed {
-            sh.act(Act::SaveCfg(Box::new(c)));
-        }
-        if sh.st.bridge.is_some() {
-            let target = match (&sh.st.link, sh.st.link_virtual) {
-                (Some(a), true) => format!("виртуальная плата {a}"),
-                (Some(a), false) => format!("плата {a}"),
-                (None, _) => "нет — подключитесь к плате выше, иначе UGCTL получит «нет связи»".into(),
-            };
-            egui::Grid::new("bridge").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
-                kv(ui, &p, "Куда идут команды", target);
-                kv(
-                    ui,
-                    &p,
-                    "Запись от UGCTL",
-                    if sh.st.bridge_writes {
-                        "разрешена"
-                    } else if sh.cfg.bridge_read_only {
-                        "закрыта: «только читает»"
-                    } else {
-                        "закрыта замком 🔒 — откройте в шапке"
-                    },
-                );
-                kv(
-                    ui,
-                    &p,
-                    "Запросов UGCTL",
-                    format!(
-                        "{}{}",
-                        sh.st.bridge_n,
-                        sh.st.bridge_peer.as_ref().map(|p| format!(" · последний от {p}")).unwrap_or_default()
-                    ),
-                );
-            });
-            hint(
+    ui.label(RichText::new("С чего начать").strong().color(p.fg2));
+    ui.horizontal_wrapped(|ui| {
+        for (n, t, tip) in [
+            ("1", "Без железа", "«Виртуальная плата», затем «Инженерам → Проверки»."),
+            ("2", "Голая NUCLEO", "Прошить, выбрать порт USART3 (Студия), проверить роль по PG14."),
+            ("3", "Ethernet", "«Найти плату». Перемычка → БЗ, RESET, снова «Найти плату»."),
+            ("4", "Плата в блоке", "«Регулировка»: READ датчиков, затем запись по одной подсистеме с прибором."),
+        ] {
+            egui::Frame::new().fill(p.panel2).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 6)).show(
                 ui,
-                &p,
-                "Каждая команда UGCTL видна в «Обмене» с меткой UGCTL; значения на «Регулировке» обновляются сами.",
+                |ui| {
+                    ui.horizontal(|ui| {
+                        badge(ui, &p, n, p.accent);
+                        ui.label(RichText::new(t).color(p.fg));
+                        info(ui, &p, tip);
+                    });
+                },
             );
         }
     });

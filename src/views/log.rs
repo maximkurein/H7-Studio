@@ -19,12 +19,7 @@ impl Default for St {
 
 pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     let p = sh.pal;
-    h1(
-        ui,
-        &p,
-        "Лог USART3 (ST-Link VCP, 115200 8N1)",
-        "Строки ugctl_log(): старт, роль и PG14, сеть, WARN, сбои. Виртуальная плата также показывает подключения и RPC внешних клиентов (ugctl-node / UGCTL).",
-    );
+    crate::views::exchange::journal_tabs(ui, sh, 1);
     ui.horizontal(|ui| {
         ui.label("Фильтр:");
         ui.text_edit_singleline(&mut st.filter);

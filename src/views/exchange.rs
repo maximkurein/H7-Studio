@@ -1,8 +1,9 @@
 //! Обмен: журнал кадров nanopb-TCP в hex, подробный пошаговый разбор прохождения
 //! команды по коду прошивки с переходом в Zed и горячей пересборкой виртуальной платы.
 
-use crate::app::{Act, Shared};
+use crate::app::{Act, Shared, View};
 use crate::core::{editor, frame, trace};
+use crate::kit::*;
 use crate::theme::mix;
 use crate::widgets::*;
 use crate::worker::Job;
@@ -12,8 +13,8 @@ pub struct St {
     tag: u8,
     pb: String,
     sel: Option<usize>,
-    only_err: bool,
-    only_ext: bool,
+    /// 0 — все, 1 — UGCTL, 2 — студия, 3 — ошибки и расхождения.
+    who: usize,
     hide_status: bool,
     /// Чекбокс: показывать подробный разбор цепочки обработки выбранного кадра + ссылки в Zed.
     detailed_trace: bool,
@@ -25,8 +26,7 @@ impl Default for St {
             tag: frame::TAG_GET_BLOCK_STATUS,
             pb: String::new(),
             sel: None,
-            only_err: false,
-            only_ext: false,
+            who: 0,
             hide_status: false,
             detailed_trace: true,
         }
@@ -41,56 +41,53 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         .and_then(editor::latest_app_mtime)
         .is_some_and(|m| sh.st.vboard_built_mtime > 0 && m > sh.st.vboard_built_mtime);
 
-    h1(
-        ui,
-        &p,
-        "Обмен",
-        "Кадр: [длина protobuf, 4 байта LE][тег][protobuf]. Показывает обмены студии и внешние запросы к виртуальной плате (ugctl-node / UGCTL).",
-    );
-
-    card(ui, &p, "Свой кадр", |ui| {
-        ui.horizontal(|ui| {
-            for t in [frame::TAG_SEND_COMMAND, frame::TAG_GET_DEVICES, frame::TAG_GET_BLOCK_STATUS, 0x7F] {
-                let name = if t == 0x7F {
-                    "0x7F неверный".to_string()
-                } else {
-                    format!("0x{t:02x} {}", frame::tag_name(t))
-                };
-                ui.selectable_value(&mut st.tag, t, name);
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label("protobuf, hex:");
-            ui.add(egui::TextEdit::singleline(&mut st.pb).desired_width(420.0).hint_text("08 02 — block_type = BU"));
-            let pb = frame::parse_hex(&st.pb);
-            if ui.add_enabled(pb.is_ok() && sh.connected(), egui::Button::new("Отправить")).clicked() {
-                sh.job(Job::Raw { tag: st.tag, pb: pb.unwrap_or_default() });
-            }
-            if let Ok(b) = frame::parse_hex(&st.pb) {
-                ui.label(
-                    RichText::new(format!("кадр: {}", frame::hex(&frame::build(st.tag, &b))))
-                        .monospace()
-                        .small()
-                        .color(p.muted),
+    journal_tabs(ui, sh, 0);
+    egui::CollapsingHeader::new(RichText::new("Отправить свой кадр").color(p.fg2)).id_salt("rawframe").show(ui, |ui| {
+        card(ui, &p, "", |ui| {
+            ui.horizontal(|ui| {
+                for t in [frame::TAG_SEND_COMMAND, frame::TAG_GET_DEVICES, frame::TAG_GET_BLOCK_STATUS, 0x7F] {
+                    let name = if t == 0x7F {
+                        "0x7F неверный".to_string()
+                    } else {
+                        format!("0x{t:02x} {}", frame::tag_name(t))
+                    };
+                    ui.selectable_value(&mut st.tag, t, name);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("protobuf, hex:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut st.pb).desired_width(420.0).hint_text("08 02 — block_type = BU"),
                 );
-            }
-        });
-        hint(
-            ui,
-            &p,
-            "Неверный тег: плата обязана закрыть соединение (tcp_server.c), студия переподключится на Обзоре.",
-        );
+                let pb = frame::parse_hex(&st.pb);
+                if ui.add_enabled(pb.is_ok() && sh.connected(), egui::Button::new("Отправить")).clicked() {
+                    sh.job(Job::Raw { tag: st.tag, pb: pb.unwrap_or_default() });
+                }
+                if let Ok(b) = frame::parse_hex(&st.pb) {
+                    ui.label(
+                        RichText::new(format!("кадр: {}", frame::hex(&frame::build(st.tag, &b))))
+                            .monospace()
+                            .small()
+                            .color(p.muted),
+                    );
+                }
+            });
+            hint(ui, &p, "Неверный тег: плата обязана закрыть соединение (tcp_server.c), студия переподключится сама.");
+        })
     });
 
     ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
-        ui.checkbox(&mut st.detailed_trace, "подробный разбор цепочки (от сети до ответа + Zed)").on_hover_text(
+        if let Some(i) = segments(ui, &p, &["Все", "UGCTL", "Студия", "Ошибки"], st.who) {
+            st.who = i;
+            st.sel = None;
+        }
+        ui.separator();
+        ui.checkbox(&mut st.detailed_trace, "разбор по шагам").on_hover_text(
             "При клике на любую строку журнала показывает все 5 этапов обработки в прошивке \
                  (TCP → Protobuf → Диспетчер → Обработчик и шина → Ответ + CRC-16) с кнопками перехода в Zed.",
         );
         ui.separator();
-        ui.checkbox(&mut st.only_err, "только ошибки");
-        ui.checkbox(&mut st.only_ext, "только внешние (EXT)");
         ui.checkbox(&mut st.hide_status, "скрыть GetBlockStatus");
         if ui.button("Очистить").clicked() {
             sh.job(Job::ClearTxns);
@@ -156,8 +153,10 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             }
             ui.end_row();
             for (i, t) in sh.st.txns.iter().enumerate().rev().take(200) {
-                if (st.only_err && t.ok && t.diff.is_none())
-                    || (st.only_ext && !t.external)
+                let ugctl = t.external && t.what.starts_with("UGCTL");
+                if (st.who == 3 && t.ok && t.diff.is_none())
+                    || (st.who == 1 && !ugctl)
+                    || (st.who == 2 && t.external)
                     || (st.hide_status && t.tag == frame::TAG_GET_BLOCK_STATUS)
                 {
                     continue;
@@ -322,4 +321,22 @@ fn show_trace_panel(ui: &mut egui::Ui, sh: &Shared, t: &crate::worker::Txn, fw_d
                 );
         }
     });
+}
+
+/// Шапка «Журнала»: команды (обмен) и лог платы — два вида одного журнала.
+pub fn journal_tabs(ui: &mut egui::Ui, sh: &Shared, sel: usize) {
+    let p = sh.pal;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Журнал").size(22.0).strong().color(p.fg));
+        info(
+            ui,
+            &p,
+            "Команды — кадры nanopb-TCP студии и UGCTL ([длина LE 4][тег][protobuf]); щелчок по строке — байты и разбор по шагам прошивки. Лог платы — строки USART3 (ugctl_log).",
+        );
+        ui.add_space(12.0);
+        if let Some(i) = segments(ui, &p, &["Команды", "Лог платы"], sel) {
+            sh.act(Act::Go(if i == 0 { View::Exchange } else { View::Log }));
+        }
+    });
+    ui.add_space(6.0);
 }

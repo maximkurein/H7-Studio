@@ -12,5 +12,6 @@ pub mod proto;
 pub mod role;
 pub mod rtos;
 pub mod settings;
+pub mod state;
 pub mod swd;
 pub mod tune;

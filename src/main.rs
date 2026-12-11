@@ -8,6 +8,7 @@ mod app;
 mod canvas;
 mod core;
 mod fmt;
+mod kit;
 mod shots;
 mod theme;
 mod views;
