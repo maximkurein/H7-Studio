@@ -170,6 +170,7 @@ impl App {
         worker.send(Job::WatchSet(cfg.watch.clone()));
         worker.send(Job::NodeCfg(cfg.node_addr.clone(), cfg.node_token.clone()));
         worker.send(Job::Compare(cfg.compare_virtual));
+        worker.send(Job::BridgeAccess(cfg.bridge_access()));
         if cfg.bridge_on {
             worker.send(Job::Bridge(Some(cfg.bridge_spec())));
         }
@@ -282,6 +283,9 @@ impl App {
                 }
                 if c.compare_virtual != self.sh.cfg.compare_virtual {
                     self.worker.send(Job::Compare(c.compare_virtual));
+                }
+                if c.bridge_access() != self.sh.cfg.bridge_access() {
+                    self.worker.send(Job::BridgeAccess(c.bridge_access()));
                 }
                 if (c.bridge_on, c.bridge_spec()) != (self.sh.cfg.bridge_on, self.sh.cfg.bridge_spec()) {
                     self.worker.send(Job::Bridge(c.bridge_on.then(|| c.bridge_spec())));

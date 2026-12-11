@@ -86,6 +86,7 @@ pub fn tile(
     w: f32,
     label: &str,
     value: &str,
+    note: &str,
     frac: Option<f32>,
     c: Color32,
     sel: bool,
@@ -116,6 +117,15 @@ pub fn tile(
         egui::FontId::proportional(12.5),
         p.fg2,
     );
+    if !note.is_empty() {
+        painter.text(
+            rect.right_top() + egui::vec2(-10.0, 11.0),
+            egui::Align2::RIGHT_TOP,
+            note,
+            egui::FontId::proportional(10.5),
+            p.muted,
+        );
+    }
     painter.text(
         rect.left_top() + egui::vec2(12.0, 28.0),
         egui::Align2::LEFT_TOP,

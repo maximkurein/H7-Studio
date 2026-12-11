@@ -52,6 +52,11 @@ pub struct Config {
     pub bridge_read_only: bool,
     pub bridge_port_bu: u16,
     pub bridge_port_bz: u16,
+    /// Пускать к мосту только этот ПК, локальные сети и Tailscale.
+    pub bridge_private_only: bool,
+    /// Требовать токен от UGCTL (`UGCTL_GRPC_TOKEN` в UGCTL / `grpc_token` у узла).
+    pub bridge_token_on: bool,
+    pub bridge_token: String,
 }
 
 impl Config {
@@ -61,6 +66,15 @@ impl Config {
             if self.bridge_lan { "0.0.0.0" } else { "127.0.0.1" }.to_string(),
             vec![(Role::Bu, self.bridge_port_bu), (Role::Bz, self.bridge_port_bz)],
         )
+    }
+
+    /// Кого пускает мост.
+    pub fn bridge_access(&self) -> super::bridge::Access {
+        super::bridge::Access {
+            private_only: self.bridge_private_only,
+            token: (self.bridge_token_on && !self.bridge_token.trim().is_empty())
+                .then(|| self.bridge_token.trim().to_string()),
+        }
     }
 }
 
@@ -94,6 +108,9 @@ impl Default for Config {
             bridge_read_only: false,
             bridge_port_bu: super::bridge::DEFAULT_PORTS[0].1,
             bridge_port_bz: super::bridge::DEFAULT_PORTS[1].1,
+            bridge_private_only: true,
+            bridge_token_on: false,
+            bridge_token: String::new(),
         }
     }
 }

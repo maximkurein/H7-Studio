@@ -34,6 +34,10 @@ pub struct St {
     /// Последнее увиденное значение и когда его поменял UGCTL — для подсветки плитки.
     seen: HashMap<String, f64>,
     flash: HashMap<String, std::time::Instant>,
+    /// Запись UGCTL, после которой на плате не то, что он просил (или ошибка): красная рамка.
+    flash_bad: HashMap<String, std::time::Instant>,
+    /// Время последней записи журнала, которую уже разобрали для подсветки.
+    writes_seen: f64,
     /// Для какого соединения «Состояние» уже прочитало датчики при открытии.
     pub(crate) state_read: Option<String>,
 }
@@ -65,6 +69,8 @@ impl Default for St {
             sel_att: None,
             seen: HashMap::new(),
             flash: HashMap::new(),
+            flash_bad: HashMap::new(),
+            writes_seen: 0.0,
             state_read: None,
         }
     }
@@ -416,6 +422,16 @@ fn adjust_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, allowed: bool) {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(format!("{} · {}", nice(id), short(id))).strong())
                             .on_hover_text(format!("{id}\n{what}"));
+                        ui.label(
+                            RichText::new(format!(
+                                "0–{} дБ, шаг {}",
+                                fmt_value(max as f64),
+                                fmt_value(step as f64)
+                            ))
+                            .small()
+                            .color(p.muted),
+                        )
+                        .on_hover_text("Значение округляется до шага и не выходит за диапазон ещё в студии; прошивка 1.1+ отвечает ошибкой на значения вне диапазона.");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let txt =
                                 cur.map(|c| format!("на плате {} дБ", fmt_value(c))).unwrap_or("на плате ?".into());
@@ -620,14 +636,23 @@ fn journal_card(ui: &mut egui::Ui, sh: &Shared, allowed: bool) {
             return;
         }
         egui::ScrollArea::vertical().id_salt("writes").max_height(260.0).show(ui, |ui| {
-            egui::Grid::new("wj").striped(true).num_columns(7).spacing([12.0, 4.0]).show(ui, |ui| {
-                for h in ["время", "устройство", "было", "задано", "стало", "итог", ""]
+            egui::Grid::new("wj").striped(true).num_columns(8).spacing([12.0, 4.0]).show(ui, |ui| {
+                for h in ["время", "кто", "устройство", "было", "задано", "стало", "итог", ""]
                 {
                     ui.label(RichText::new(h).strong().color(p.fg2));
                 }
                 ui.end_row();
                 for w in sh.st.writes.iter().rev() {
                     ui.label(RichText::new(crate::fmt::clock(w.t)).monospace().small().color(p.muted));
+                    match &w.by {
+                        Some(peer) => {
+                            ui.label(RichText::new("UGCTL").small().color(p.warn))
+                                .on_hover_text(format!("UGCTL с {peer}"));
+                        }
+                        None => {
+                            ui.label(RichText::new("студия").small().color(p.muted));
+                        }
+                    }
                     ui.label(RichText::new(short(&w.device)).monospace()).on_hover_text(&w.device);
                     ui.label(RichText::new(&w.before_text).monospace());
                     ui.label(RichText::new(&w.requested).monospace());
@@ -638,7 +663,7 @@ fn journal_card(ui: &mut egui::Ui, sh: &Shared, allowed: bool) {
                         Some(false) => ("расходится".into(), p.err),
                         None => (format!("{} мс", w.ms as u32), p.muted),
                     };
-                    badge(ui, &p, &t, c);
+                    ui.scope(|ui| badge(ui, &p, &t, c)).response.on_hover_text(&w.message);
                     let back = w.before.filter(|_| catalog::payload_for(&w.device, 0.0).is_some());
                     if let Some(b) = back {
                         if ui
@@ -994,28 +1019,74 @@ fn path_map(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             }
         }
     }
+    // записи UGCTL из журнала: оранжевая рамка — изменил, красная — на плате не то, что он просил
+    for w in sh.st.writes.iter().filter(|w| w.t > st.writes_seen) {
+        if w.by.is_some() {
+            st.flash.insert(w.device.clone(), std::time::Instant::now());
+            if w.verified() == Some(false) {
+                st.flash_bad.insert(w.device.clone(), std::time::Instant::now());
+            } else {
+                st.flash_bad.remove(&w.device);
+            }
+        }
+    }
+    st.writes_seen = sh.st.writes.back().map_or(st.writes_seen, |w| w.t.max(st.writes_seen));
     let flashing = |st: &St, id: &str| st.flash.get(id).is_some_and(|t| t.elapsed().as_secs_f32() < 3.0);
-    if st.flash.values().any(|t| t.elapsed().as_secs_f32() < 3.0) {
+    let bad = |st: &St, id: &str| st.flash_bad.get(id).is_some_and(|t| t.elapsed().as_secs_f32() < 15.0);
+    if st.flash.values().any(|t| t.elapsed().as_secs_f32() < 3.0)
+        || st.flash_bad.values().any(|t| t.elapsed().as_secs_f32() < 15.0)
+    {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
     }
+    let last_ugctl = |id: &str| -> Option<String> {
+        sh.st.writes.iter().rev().find(|w| w.device == id && w.by.is_some()).map(|w| {
+            let res = if w.status != 1 {
+                format!("{}: {}", crate::core::pb::status_name(w.status), w.message)
+            } else {
+                format!("стало {}", w.readback_text)
+            };
+            format!("\nUGCTL {}: задано {}, {res}", w.by.as_deref().unwrap_or(""), w.requested)
+        })
+    };
     card(ui, &p, "", |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Аттенюаторы").strong().color(p.fg2));
-            info(ui, &p, "Шкала — доля от максимума аттенюатора. Щелчок — регулятор ниже. Оранжевая рамка — значение только что изменил UGCTL.");
+            info(ui, &p, "Шкала — доля от максимума аттенюатора, справа вверху — диапазон и шаг. Щелчок — регулятор ниже. Оранжевая рамка — значение только что изменил UGCTL, красная — UGCTL просил другое или плата отказала (подробности в подсказке плитки и в журнале записей).");
         });
         ui.add_space(4.0);
         let w = 168.0;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
             for id in &atts {
-                let (_, max, what) = catalog::att_spec(id);
+                let (step, max, what) = catalog::att_spec(id);
                 let cur = known(sh, id);
                 let val = cur.map(|v| format!("{} дБ", fmt_value(v))).unwrap_or("—".into());
                 let sel = st.sel_att.as_deref() == Some(id.as_str());
-                let c = if flashing(st, id) { p.warn } else { p.accent };
-                let r =
-                    tile(ui, &p, w, &nice(id), &val, cur.map(|v| (v / max as f64) as f32), c, sel || flashing(st, id))
-                        .on_hover_text(format!("{id}\n{what}\nмаксимум {} дБ", fmt_value(max as f64)));
+                let c = if bad(st, id) {
+                    p.err
+                } else if flashing(st, id) {
+                    p.warn
+                } else {
+                    p.accent
+                };
+                let note = format!("0–{} · {}", fmt_value(max as f64), fmt_value(step as f64));
+                let r = tile(
+                    ui,
+                    &p,
+                    w,
+                    &nice(id),
+                    &val,
+                    &note,
+                    cur.map(|v| (v / max as f64) as f32),
+                    c,
+                    sel || flashing(st, id) || bad(st, id),
+                )
+                .on_hover_text(format!(
+                    "{id}\n{what}\nдиапазон 0–{} дБ, шаг {} дБ{}",
+                    fmt_value(max as f64),
+                    fmt_value(step as f64),
+                    last_ugctl(id).unwrap_or_default()
+                ));
                 if r.clicked() {
                     st.sel_att = Some(id.clone());
                 }
@@ -1037,19 +1108,26 @@ fn path_map(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                         Some(false) => p.muted,
                         None => p.line2,
                     };
-                    let c = if flashing(st, id) { p.warn } else { c };
+                    let c = if bad(st, id) {
+                        p.err
+                    } else if flashing(st, id) {
+                        p.warn
+                    } else {
+                        c
+                    };
                     let txt = format!("{}  {}", if cur == Some(true) { "●" } else { "○" }, nice(id));
                     let b = egui::Button::new(RichText::new(txt).color(if cur == Some(true) { p.fg } else { p.fg2 }))
                         .fill(crate::theme::mix(c, 16.0, p.panel))
                         .stroke(Stroke::new(1.0_f32, c))
                         .corner_radius(12);
                     let r = ui.add_enabled(allowed, b).on_hover_text(format!(
-                        "{id}: {}",
+                        "{id}: {}{}",
                         match cur {
                             Some(true) => "вкл",
                             Some(false) => "выкл",
                             None => "неизвестно",
-                        }
+                        },
+                        last_ugctl(id).unwrap_or_default()
                     ));
                     if r.clicked() {
                         adjust(sh, id, if cur == Some(true) { 0.0 } else { 1.0 });

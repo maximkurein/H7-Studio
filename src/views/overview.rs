@@ -96,8 +96,21 @@ fn pipeline(ui: &mut egui::Ui, sh: &Shared, sel: &mut Sel) {
     let (ug_c, ug_1, ug_2) = match (&sh.st.bridge, &sh.st.bridge_err) {
         (Some(_), _) => (
             p.ok,
-            format!(":{} · :{}", sh.cfg.bridge_port_bu, sh.cfg.bridge_port_bz),
-            format!("{} запросов", sh.st.bridge_n),
+            format!(
+                ":{} · :{}{}",
+                sh.cfg.bridge_port_bu,
+                sh.cfg.bridge_port_bz,
+                if sh.st.bridge_token { " · 🔑" } else { "" }
+            ),
+            match (&sh.st.bridge_peer, &sh.st.bridge_last) {
+                (Some(peer), Some((_, _, ms))) => format!(
+                    "{} · {} · {:.0} мс",
+                    sh.st.bridge_n,
+                    peer.rsplit_once(':').map_or(peer.as_str(), |(h, _)| h),
+                    ms
+                ),
+                _ => format!("{} запросов", sh.st.bridge_n),
+            },
         ),
         (None, Some(_)) => (p.err, "порт занят".into(), "мост не запущен".into()),
         _ => (p.muted, "мост выключен".into(), "щёлкните, чтобы включить".into()),
@@ -381,6 +394,16 @@ fn bridge_panel(ui: &mut egui::Ui, sh: &Shared) {
             {
                 save(sh, |c| c.bridge_lan = lan);
             }
+            if sh.cfg.bridge_lan {
+                let mut pr = sh.cfg.bridge_private_only;
+                if ui
+                    .checkbox(&mut pr, "только локальная сеть и Tailscale")
+                    .on_hover_text("Пускать этот ПК, 10.x, 172.16–31.x, 192.168.x, 169.254.x и Tailscale 100.64–127.x. Остальным — отказ PERMISSION_DENIED.")
+                    .changed()
+                {
+                    save(sh, |c| c.bridge_private_only = pr);
+                }
+            }
             let mut ro = sh.cfg.bridge_read_only;
             if ui
                 .checkbox(&mut ro, "UGCTL только читает")
@@ -390,6 +413,7 @@ fn bridge_panel(ui: &mut egui::Ui, sh: &Shared) {
                 save(sh, |c| c.bridge_read_only = ro);
             }
         });
+        token_row(ui, sh);
         if sh.st.bridge.is_some() {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -411,12 +435,87 @@ fn bridge_panel(ui: &mut egui::Ui, sh: &Shared) {
                 if let Some(peer) = &sh.st.bridge_peer {
                     badge(ui, &p, &format!("от {peer}"), p.muted);
                 }
+                if let Some((t, what, ms)) = &sh.st.bridge_last {
+                    ui.label(
+                        RichText::new(format!("последний {} · {what} · {ms:.1} мс", crate::fmt::clock(*t)))
+                            .small()
+                            .monospace()
+                            .color(p.fg2),
+                    )
+                    .on_hover_text(
+                        "Время по часам сеанса; мс — от приёма запроса мостом до ответа UGCTL, включая обмен с платой.",
+                    );
+                }
+                if sh.st.bridge_denied > 0 {
+                    ui.scope(|ui| badge(ui, &p, &format!("не пущено {}", sh.st.bridge_denied), p.err))
+                        .response
+                        .on_hover_text(sh.st.bridge_denied_last.clone().unwrap_or_default());
+                }
                 if ui.small_button("в журнал →").clicked() {
                     sh.act(Act::Go(View::Exchange));
                 }
             });
         }
     });
+}
+
+/// Токен моста: включить, задать, сгенерировать, скопировать. Сохраняется по Enter / уходу из поля.
+fn token_row(ui: &mut egui::Ui, sh: &Shared) {
+    let p = sh.pal;
+    ui.horizontal(|ui| {
+        let mut on = sh.cfg.bridge_token_on;
+        if ui
+            .checkbox(&mut on, "требовать токен")
+            .on_hover_text("UGCTL присылает токен в метаданных x-ugctl-token (или authorization: Bearer). В UGCTL 9.6+: переменная UGCTL_GRPC_TOKEN или поле «Токен» на стартовом экране. Без токена или с чужим — отказ UNAUTHENTICATED.")
+            .changed()
+        {
+            if on && sh.cfg.bridge_token.trim().is_empty() {
+                let t = new_token();
+                save(sh, |c| {
+                    c.bridge_token_on = true;
+                    c.bridge_token = t;
+                });
+            } else {
+                save(sh, |c| c.bridge_token_on = on);
+            }
+        }
+        if !sh.cfg.bridge_token_on {
+            return;
+        }
+        let id = egui::Id::new("bridge_token_draft");
+        let mut draft: String = ui.data(|d| d.get_temp(id)).unwrap_or_else(|| sh.cfg.bridge_token.clone());
+        let r = ui.add(egui::TextEdit::singleline(&mut draft).desired_width(260.0).font(egui::TextStyle::Monospace));
+        if r.lost_focus() {
+            let t = draft.trim().to_string();
+            if t != sh.cfg.bridge_token && !t.is_empty() {
+                save(sh, |c| c.bridge_token = t);
+            }
+            ui.data_mut(|d| d.remove::<String>(id));
+        } else if r.has_focus() {
+            ui.data_mut(|d| d.insert_temp(id, draft));
+        }
+        if ui.small_button("новый").on_hover_text("Сгенерировать случайный токен").clicked() {
+            let t = new_token();
+            save(sh, |c| c.bridge_token = t);
+        }
+        if ui.small_button("копировать").clicked() {
+            ui.ctx().copy_text(sh.cfg.bridge_token.clone());
+        }
+        if sh.cfg.bridge_token.trim().is_empty() {
+            ui.label(RichText::new("пустой токен — мост пускает без него").small().color(p.warn));
+        }
+    });
+}
+
+/// Случайный токен: 32 шестнадцатеричных символа (RandomState берёт ключи из ОС).
+fn new_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let part = || {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+        h.finish()
+    };
+    format!("{:016x}{:016x}", part(), part())
 }
 
 fn studio_panel(ui: &mut egui::Ui, sh: &Shared) {

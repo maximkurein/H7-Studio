@@ -167,6 +167,8 @@ pub struct WriteRec {
     pub status: i32,
     pub message: String,
     pub ms: f64,
+    /// Кто записал: `None` — студия, `Some(адрес)` — UGCTL через мост.
+    pub by: Option<String>,
 }
 
 impl WriteRec {
@@ -232,6 +234,14 @@ pub struct State {
     pub bridge_n: u64,
     pub bridge_peer: Option<String>,
     pub bridge_writes: bool,
+    /// Последний запрос UGCTL: время (часы сеанса), что, сколько мс от приёма до ответа.
+    pub bridge_last: Option<(f64, String, f64)>,
+    /// Сколько запросов мост не пустил и последняя причина.
+    pub bridge_denied: u64,
+    pub bridge_denied_last: Option<String>,
+    /// Мост требует токен / пускает только свои сети.
+    pub bridge_token: bool,
+    pub bridge_private_only: bool,
     /// Плату держит блок узла (код блока), студия к ней не достучалась.
     pub board_busy_node: Option<String>,
     pub compare: bool,
@@ -317,6 +327,10 @@ pub enum Job {
     BridgeTakeOver(String, Vec<(Role, u16)>),
     /// Разрешена ли запись от UGCTL (замок студии и «UGCTL только читает»).
     BridgeWrites(bool),
+    /// Кого пускать к мосту (меняется без перезапуска портов).
+    BridgeAccess(crate::core::bridge::Access),
+    /// Мост не пустил запрос: адрес клиента и причина.
+    BridgeDenied(String, String),
     /// Запрос UGCTL, пришедший на мост.
     BridgeCall(bridge::Call),
     /// Остановить блок узла, который держит плату, и подключиться к ней: (блок, роль, адрес платы).
@@ -389,6 +403,7 @@ struct Io {
     node_token: String,
     bridge: Option<Bridge>,
     bridge_writes: bool,
+    bridge_access: crate::core::bridge::Access,
     /// Свой отправитель заданий — для моста.
     me: Sender<Job>,
     compare: bool,
@@ -426,6 +441,7 @@ impl Io {
             node_token: String::new(),
             bridge: None,
             bridge_writes: false,
+            bridge_access: crate::core::bridge::Access { private_only: true, token: None },
             me,
             compare: false,
             shadow_role: None,
@@ -968,6 +984,28 @@ impl Io {
                 self.edit(|st| st.bridge_writes = on);
             }
             Job::BridgeCall(c) => self.bridge_call(c),
+            Job::BridgeAccess(a) => {
+                if let Some(b) = &self.bridge {
+                    b.set_access(a.clone());
+                }
+                self.edit(|st| {
+                    st.bridge_token = a.token.is_some();
+                    st.bridge_private_only = a.private_only;
+                });
+                self.bridge_access = a;
+            }
+            Job::BridgeDenied(peer, why) => {
+                let t = self.now();
+                let line = format!("UGCTL [{peer}] → не пущен: {why}");
+                if let Some(ses) = &mut self.session {
+                    ses.log("U", &line);
+                }
+                self.edit(|st| {
+                    st.bridge_denied += 1;
+                    st.bridge_denied_last = Some(format!("{peer}: {why}"));
+                    push_log(st, t, LogSrc::External, vec![line]);
+                });
+            }
             Job::ReleaseFromNode(block, role, addr) => {
                 self.busy(Some("останавливаю блок узла, чтобы освободить плату…"));
                 match node::request(self.node_or_default(), &self.node_token, "stop", Some(&block)) {
@@ -1279,11 +1317,22 @@ impl Io {
         self.bridge = None;
         let me = std::sync::Mutex::new(self.me.clone());
         let ctx = self.ctx.clone();
-        let r = Bridge::start(ip, ports, move |c| {
-            let ok = me.lock().unwrap_or_else(|e| e.into_inner()).send(Job::BridgeCall(c)).is_ok();
-            ctx.request_repaint();
-            ok
-        });
+        let me2 = std::sync::Mutex::new(self.me.clone());
+        let ctx2 = self.ctx.clone();
+        let r = Bridge::start(
+            ip,
+            ports,
+            self.bridge_access.clone(),
+            move |c| {
+                let ok = me.lock().unwrap_or_else(|e| e.into_inner()).send(Job::BridgeCall(c)).is_ok();
+                ctx.request_repaint();
+                ok
+            },
+            move |peer, why| {
+                let _ = me2.lock().unwrap_or_else(|e| e.into_inner()).send(Job::BridgeDenied(peer, why));
+                ctx2.request_repaint();
+            },
+        );
         match r {
             Ok(b) => {
                 let d = b.describe();
@@ -1348,6 +1397,11 @@ impl Io {
             },
         };
         let label = format!("UGCTL [{} → {}] {what}", trace.peer, role.name());
+        // значение до записи UGCTL — для строки «было → задано → стало» в журнале регулировки
+        let before = req
+            .as_ref()
+            .filter(|r| r.command_code == pb::CMD_WRITE)
+            .and_then(|r| self.st.lock().unwrap_or_else(|e| e.into_inner()).known.get(&r.device_id).copied());
         self.edit(|st| {
             st.bridge_n += 1;
             st.bridge_peer = Some(trace.peer.clone());
@@ -1380,13 +1434,19 @@ impl Io {
                     None => {
                         let body = ex.rx[frame::HEADER..].to_vec();
                         if let (Some(r), Ok(resp)) = (&req, client::decode_command(&ex)) {
-                            self.after_ugctl(r, resp, ex.ms);
+                            self.after_ugctl(r, resp, ex.ms, &trace.peer, before);
                         }
                         Ok(body)
                     }
                 },
             }
         };
+        let (t, ms_all) = (self.now(), t0.elapsed().as_secs_f64() * 1000.0);
+        let what_ok = match &answer {
+            Ok(_) => what.clone(),
+            Err(e) => format!("{what} — {}", e.message()),
+        };
+        self.edit(|st| st.bridge_last = Some((t, what_ok, ms_all)));
         if tag == frame::TAG_SEND_COMMAND {
             if let (Some(b), Ok(resp)) = (&mut self.bridge, &answer) {
                 let us = u32::try_from(t0.elapsed().as_micros()).unwrap_or(u32::MAX);
@@ -1403,11 +1463,20 @@ impl Io {
     }
 
     /// После команды UGCTL: значения на «Регулировке» и в «Устройствах» — как после своей команды.
-    fn after_ugctl(&mut self, r: &pb::CommandRequest, resp: pb::CommandResponse, ms: f64) {
+    fn after_ugctl(
+        &mut self,
+        r: &pb::CommandRequest,
+        resp: pb::CommandResponse,
+        ms: f64,
+        peer: &str,
+        before: Option<f64>,
+    ) {
         let device = r.device_id.clone();
+        let readback =
+            if r.command_code == pb::CMD_WRITE { self.ugctl_write_rec(r, &resp, ms, peer, before) } else { None };
         let (resp, ms, cmd) = if r.command_code != pb::CMD_READ && resp.status == 1 {
             // UGCTL записал: перечитать, чтобы студия показала, что теперь на плате
-            match self.read_quiet(&device) {
+            match readback.map(Ok).unwrap_or_else(|| self.read_quiet(&device)) {
                 Ok((rr, m)) => (rr, m, pb::CMD_READ),
                 Err(_) => return,
             }
@@ -1449,6 +1518,65 @@ impl Io {
             }
             st.reads.insert(device, res);
         });
+    }
+
+    /// WRITE от UGCTL в журнале регулировки: было → задано → стало, со сверкой, как у своей записи.
+    fn ugctl_write_rec(
+        &mut self,
+        r: &pb::CommandRequest,
+        resp: &pb::CommandResponse,
+        ms: f64,
+        peer: &str,
+        before: Option<f64>,
+    ) -> Option<(pb::CommandResponse, f64)> {
+        let device = r.device_id.clone();
+        let (requested, requested_v) = ugctl_requested(r);
+        let after = if resp.status == 1 { self.read_quiet(&device).ok() } else { None };
+        let (av, at) = read_value(&device, &after);
+        let rec = WriteRec {
+            t: self.now(),
+            device: device.clone(),
+            before,
+            before_text: before.map(fmt_value).unwrap_or_else(|| "—".into()),
+            requested,
+            requested_v,
+            readback: av,
+            readback_text: at,
+            status: resp.status,
+            message: resp.message.clone(),
+            ms,
+            by: Some(peer.to_string()),
+        };
+        if let Some(ses) = &mut self.session {
+            ses.write(
+                &device,
+                &rec.before_text,
+                &format!("{} (UGCTL {peer})", rec.requested),
+                &rec.readback_text,
+                pb::status_name(rec.status),
+                rec.ms,
+                &rec.message,
+            );
+        }
+        match rec.verified() {
+            Some(false) if rec.status != 1 => self.toast(
+                Tone::Err,
+                format!("UGCTL: {device} = {} — {}: {}", rec.requested, pb::status_name(rec.status), rec.message),
+            ),
+            Some(false) => self
+                .toast(Tone::Err, format!("UGCTL: {device} задано {}, на плате {}", rec.requested, rec.readback_text)),
+            _ => {}
+        }
+        self.edit(|st| {
+            if let Some(v) = rec.readback {
+                st.known.insert(rec.device.clone(), v);
+            }
+            st.writes.push_back(rec);
+            while st.writes.len() > 300 {
+                st.writes.pop_front();
+            }
+        });
+        after
     }
 
     /// Тихий READ (без записи в журнал обмена) для наблюдения и регулировки.
@@ -1517,6 +1645,7 @@ impl Io {
             status,
             message,
             ms: ex.ms,
+            by: None,
         };
         if let Some(ses) = &mut self.session {
             ses.write(
@@ -2141,6 +2270,30 @@ fn summarize(ex: &Exchange) -> (String, bool) {
     }
 }
 
+/// Что просил UGCTL: текст для журнала и число для сверки.
+fn ugctl_requested(r: &pb::CommandRequest) -> (String, Option<f64>) {
+    match &r.payload {
+        Some(pb::Payload::SetAttenuator(a)) => {
+            let v = a.attenuation_value_db as f64;
+            (format!("{} дБ", fmt_value(v)), v.is_finite().then_some(v))
+        }
+        Some(pb::Payload::SetLedState(l)) => {
+            ((if l.state { "вкл" } else { "выкл" }).into(), Some(l.state as u8 as f64))
+        }
+        Some(pb::Payload::Generic(b)) if catalog::kind_of(&r.device_id) == catalog::Kind::Db && b.len() >= 4 => {
+            let v = f32::from_be_bytes([b[0], b[1], b[2], b[3]]) as f64;
+            (format!("{} дБ", fmt_value(v)), v.is_finite().then_some(v))
+        }
+        Some(pb::Payload::Generic(b)) if b.len() == 1 => (b[0].to_string(), Some(b[0] as f64)),
+        Some(pb::Payload::Generic(b)) if b.len() == 2 => {
+            let v = u16::from_be_bytes([b[0], b[1]]);
+            (v.to_string(), Some(v as f64))
+        }
+        Some(pb::Payload::Generic(b)) => (frame::hex(b), None),
+        None => ("—".into(), None),
+    }
+}
+
 fn read_value(id: &str, r: &Option<(pb::CommandResponse, f64)>) -> (Option<f64>, String) {
     match r {
         Some((resp, _)) if resp.status == 1 => match frame::decode_read_data(&resp.read_data) {
@@ -2458,21 +2611,25 @@ mod tests {
         wait(&w, 5.0, "мост", |s| s.bridge.is_some());
 
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let call = |port: u16, method: &str, body: Vec<u8>| -> Result<Vec<u8>, tonic::Status> {
-            rt.block_on(async {
-                let ch = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
-                    .unwrap()
-                    .connect()
-                    .await
-                    .map_err(|e| tonic::Status::unavailable(e.to_string()))?;
-                let mut g = tonic::client::Grpc::new(ch);
-                g.ready().await.map_err(|e| tonic::Status::unavailable(e.to_string()))?;
-                let path = format!("/{}/{method}", bridge::SERVICE).parse().unwrap();
-                g.unary(tonic::Request::new(body), path, crate::core::bridge::test_codec())
-                    .await
-                    .map(|r| r.into_inner())
-            })
-        };
+        let call_tok =
+            |port: u16, method: &str, body: Vec<u8>, token: Option<&str>| -> Result<Vec<u8>, tonic::Status> {
+                rt.block_on(async {
+                    let ch = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
+                        .unwrap()
+                        .connect()
+                        .await
+                        .map_err(|e| tonic::Status::unavailable(e.to_string()))?;
+                    let mut g = tonic::client::Grpc::new(ch);
+                    g.ready().await.map_err(|e| tonic::Status::unavailable(e.to_string()))?;
+                    let path = format!("/{}/{method}", bridge::SERVICE).parse().unwrap();
+                    let mut req = tonic::Request::new(body);
+                    if let Some(t) = token {
+                        req.metadata_mut().insert(bridge::TOKEN_HEADER, t.parse().unwrap());
+                    }
+                    g.unary(req, path, crate::core::bridge::test_codec()).await.map(|r| r.into_inner())
+                })
+            };
+        let call = |port: u16, method: &str, body: Vec<u8>| call_tok(port, method, body, None);
         let send = |id: &str, code: i32, payload: Option<pb::Payload>| -> pb::CommandResponse {
             let req =
                 pb::CommandRequest { block_type: pb::BLOCK_BU, device_id: id.into(), command_code: code, payload };
@@ -2504,6 +2661,38 @@ mod tests {
             .iter()
             .any(|t| t.external && t.what.starts_with("UGCTL") && t.what.contains("WRITE bu_attenuator_msv")));
         assert!(s.bridge_n >= 5);
+        assert!(s.bridge_last.is_some());
+        // запись UGCTL — в журнале регулировки: было → задано → стало
+        let rec = s.writes.iter().rev().find(|w| w.device == "bu_attenuator_msv").expect("запись UGCTL в журнале");
+        assert!(rec.by.is_some());
+        assert_eq!(rec.readback, Some(9.0));
+        assert_eq!(rec.verified(), Some(true));
+        // вне диапазона прошивка отказывает, журнал это показывает
+        let r = send(
+            "bu_attenuator_msv",
+            pb::CMD_WRITE,
+            Some(pb::Payload::SetAttenuator(pb::SetAttenuatorPayload { attenuation_value_db: 200.0 })),
+        );
+        assert_eq!(r.status, 2, "{}", r.message);
+        assert!(r.message.contains("out of range"), "{}", r.message);
+        let s = wait(&w, 3.0, "отказ в журнале", |s| {
+            s.writes.back().is_some_and(|w| w.status == 2 && w.by.is_some())
+        });
+        assert_eq!(s.writes.back().unwrap().verified(), Some(false));
+        assert_eq!(s.known.get("bu_attenuator_msv"), Some(&9.0));
+
+        // токен: без него и с чужим — отказ, с верным — проходит
+        w.send(Job::BridgeAccess(bridge::Access { private_only: true, token: Some("t-123".into()) }));
+        wait(&w, 2.0, "токен", |s| s.bridge_token);
+        assert_eq!(call(bu_port, "GetBlockStatus", vec![]).unwrap_err().code(), tonic::Code::Unauthenticated);
+        assert_eq!(
+            call_tok(bu_port, "GetBlockStatus", vec![], Some("nope")).unwrap_err().code(),
+            tonic::Code::Unauthenticated
+        );
+        assert!(call_tok(bu_port, "GetBlockStatus", vec![], Some("t-123")).is_ok());
+        wait(&w, 2.0, "отказ учтён", |s| s.bridge_denied >= 2);
+        w.send(Job::BridgeAccess(bridge::Access { private_only: true, token: None }));
+        wait(&w, 2.0, "без токена", |s| !s.bridge_token);
 
         // порт БЗ, а плата в роли БУ — честный отказ
         let e = call(bz_port, "GetBlockStatus", vec![]).unwrap_err();
@@ -2513,7 +2702,7 @@ mod tests {
         assert_eq!(call(bu_port, "Nope", vec![]).unwrap_err().code(), tonic::Code::Unimplemented);
 
         // второй мост на тех же портах не встанет и скажет почему
-        let again = Bridge::start("127.0.0.1", &[(Role::Bu, bu_port)], |_| true);
+        let again = Bridge::start("127.0.0.1", &[(Role::Bu, bu_port)], Default::default(), |_| true, |_, _| {});
         assert!(again.err().unwrap().contains("занят"));
 
         w.send(Job::Bridge(None));

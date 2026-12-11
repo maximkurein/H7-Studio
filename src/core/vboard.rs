@@ -664,6 +664,15 @@ fn serve(mut sock: TcpStream, peer: Option<SocketAddr>, stop: Arc<AtomicBool>) {
 #[cfg(all(test, not(no_vboard)))]
 mod tests {
     use super::*;
+
+    /// Версия прошивки: блок БУ, MAJ.MIN.PATCH, день, месяц, год и CRC16 (номер меняется с прошивкой).
+    fn assert_fw_version(rd: &[u8]) {
+        assert_eq!(rd.len(), 9, "{rd:02x?}");
+        assert_eq!(rd[0], 0x01);
+        assert!(rd[1] >= 1, "major {}", rd[1]);
+        let crc = crate::core::frame::crc16(&rd[..7]);
+        assert_eq!(&rd[7..], &crc.to_le_bytes(), "{rd:02x?}");
+    }
     use crate::core::client::{self, Client};
     use crate::core::frame;
     use crate::core::pb;
@@ -711,7 +720,7 @@ mod tests {
         };
         let r = client::decode_command(&c.rpc(frame::TAG_SEND_COMMAND, &req.encode_to_vec())).unwrap();
         assert_eq!(r.status, 1);
-        assert_eq!(r.read_data, vec![0x01, 0x01, 0x00, 0x01, 0x0b, 0x01, 0x1a, 0xfa, 0x74]);
+        assert_fw_version(&r.read_data);
 
         let devs = client::decode_devices(&c.rpc(frame::TAG_GET_DEVICES, &[])).unwrap();
         assert!(devs.devices.iter().any(|d| d.id == "bu_rfswitch_s1"));
@@ -753,7 +762,7 @@ mod tests {
             assert_eq!(st_live.parameters.get("board_role").map(String::as_str), Some("BU"));
             let r_live = client::decode_command(&c.rpc(frame::TAG_SEND_COMMAND, &req.encode_to_vec())).unwrap();
             assert_eq!(r_live.status, 1);
-            assert_eq!(r_live.read_data, vec![0x01, 0x01, 0x00, 0x01, 0x0b, 0x01, 0x1a, 0xfa, 0x74]);
+            assert_fw_version(&r_live.read_data);
         }
     }
 }
