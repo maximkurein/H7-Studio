@@ -23,6 +23,7 @@ pub enum View {
     Mcu,
     Memory,
     Rtos,
+    Scope,
     Role,
     Devices,
     Tune,
@@ -42,6 +43,7 @@ pub const NAV: &[(View, &str, &str, &str)] = &[
     (View::Tune, "◐", "Регулировка", "тракт, процесс и пуск — с чтением обратно и откатом"),
     (View::State, "◔", "Состояние", "лампочки BLOCK_STATE, датчики с графиками, события"),
     (View::Exchange, "⇄", "Журнал", "команды студии и UGCTL, лог платы, разбор байтов"),
+    (View::Scope, "∿", "Осциллограф", "измерения, события, триггеры и сравнение сеансов"),
     (View::Devices, "☷", "Устройства", "READ / WRITE по каждому устройству роли"),
     (View::Checks, "✓", "Проверки", "шаги START.md автоматически"),
     (View::Role, "⇅", "Роль и перемычка", "PG14, DD25, адреса БУ / БЗ / UNDEFINED"),
@@ -50,7 +52,7 @@ pub const NAV: &[(View, &str, &str, &str)] = &[
     (View::Board, "▦", "Плата NUCLEO", "NUCLEO-H743ZI2, разъёмы и цепи БУ/БЗ"),
     (View::Mcu, "⊞", "Контроллер", "STM32H743ZIT6: структура, шины, такты, выводы"),
     (View::Memory, "▤", "Память и векторы", "Flash/RAM/D2 ETH DMA/MPU и таблица NVIC"),
-    (View::Rtos, "⟳", "FreeRTOS", "задачи, стеки, куча, сторож, поток данных"),
+    (View::Rtos, "⟳", "Исполнение", "задачи, стеки, куча, сторож, поток данных"),
     (View::Proto, "§", "Протокол (proto)", "справочник device_control.proto, wire-теги и лимиты nanopb"),
     (View::Code, "⌘", "Код и сборка", "исходники app/, запуск редактора и горячая пересборка"),
     (View::Log, "☰", "Лог платы", "текстовый лог прошивки USART3"),
@@ -58,7 +60,7 @@ pub const NAV: &[(View, &str, &str, &str)] = &[
 ];
 
 /// Рабочие экраны — всегда на виду; остальное — в свёрнутом разделе «Инженерам».
-const PRIMARY: usize = 4;
+const PRIMARY: usize = 5;
 
 pub enum Act {
     Job(Box<Job>),
@@ -137,6 +139,7 @@ pub struct ViewState {
     pub memory: views::memory::St,
     pub rtos: views::rtos::St,
     pub code: views::code::St,
+    pub scope: views::scope::St,
     pub assistant: views::assistant::Panel,
     pub devices: views::devices::St,
     pub tune: views::tune::St,
@@ -273,6 +276,9 @@ impl App {
             Act::Job(j) => self.worker.send(*j),
             Act::Go(v) => self.sh.view = v,
             Act::SaveCfg(c) => {
+                if c.fw_dir != self.sh.cfg.fw_dir {
+                    self.worker.send(Job::Image(None));
+                }
                 if c.poll_ms != self.sh.cfg.poll_ms {
                     self.worker.send(Job::PollMs(c.poll_ms));
                 }
@@ -603,6 +609,7 @@ impl eframe::App for App {
                     View::Tune => views::tune::show(ui, sh, &mut vs.tune),
                     View::Exchange => views::exchange::show(ui, sh, &mut vs.exchange),
                     View::Proto => views::proto::show(ui, sh, &mut vs.proto),
+                    View::Scope => views::scope::show(ui, sh, &mut vs.scope),
                     View::Code => views::code::show(ui, sh, &mut vs.code),
                     View::Buses => views::buses::show(ui, sh),
                     View::Log => views::log::show(ui, sh, &mut vs.log),

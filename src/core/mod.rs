@@ -18,3 +18,6 @@ pub mod serial;
 pub mod session;
 pub mod trace;
 pub mod vboard;
+pub mod elf;
+pub mod diag;
+pub mod scope;

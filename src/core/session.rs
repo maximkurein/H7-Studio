@@ -11,9 +11,13 @@ pub struct Session {
     log: BufWriter<File>,
     txn: BufWriter<File>,
     writes: BufWriter<File>,
+    scope: BufWriter<File>,
 }
 
 pub fn root() -> PathBuf {
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("h7studio-sessions-{}", std::process::id()));
+    }
     dirs::document_dir()
         .or_else(dirs::home_dir)
         .unwrap_or_else(|| PathBuf::from("."))
@@ -35,16 +39,17 @@ fn csv(s: &str) -> String {
 
 impl Session {
     pub fn open() -> Result<Session, String> {
-        let name = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
+        let name = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S%.3f").to_string();
         let dir = root().join(name);
-        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        fs::create_dir_all(root()).and_then(|_| fs::create_dir(&dir)).map_err(|e| format!("{}: {e}", dir.display()))?;
         let f = |n: &str| File::create(dir.join(n)).map(BufWriter::new).map_err(|e| format!("{n}: {e}"));
         let mut txn = f("exchange.csv")?;
         let mut writes = f("writes.csv")?;
         let log = f("log.txt")?;
         let _ = writeln!(txn, "time,addr,what,ms,ok,result,tx_hex,rx_hex");
         let _ = writeln!(writes, "time,device,before,requested,readback,status,ms,message");
-        Ok(Session { dir, log, txn, writes })
+        let scope = f("scope.jsonl")?;
+        Ok(Session { dir, log, txn, writes, scope })
     }
 
     pub fn log(&mut self, src: &str, line: &str) {
@@ -92,7 +97,13 @@ impl Session {
         let _ = self.writes.flush();
     }
 
+    pub fn point(&mut self, point: &super::scope::Point) -> std::io::Result<()> {
+        serde_json::to_writer(&mut self.scope, point)?;
+        writeln!(self.scope)
+    }
+
     pub fn flush(&mut self) {
+        let _ = self.scope.flush();
         let _ = self.log.flush();
         let _ = self.txn.flush();
         let _ = self.writes.flush();

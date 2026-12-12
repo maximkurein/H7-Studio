@@ -21,8 +21,8 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         h1(
             ui,
             &p,
-            "FreeRTOS (CMSIS-RTOS v2)",
-            "heap_4 · 128 КБ · тик 1 кГц · HAL Timebase = TIM6 · кооперативный сторож IWDG1 (~2000 мс)",
+            "Исполнение программы",
+            "Суперцикл, FreeRTOS и причины сброса. Источник данных указан рядом с измерениями.",
         );
 
         ui.horizontal_wrapped(|ui| {
@@ -38,13 +38,15 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         });
         ui.add_space(6.0);
 
+        execution(ui,sh);
+        let snap=sh.st.vsnap.filter(|_|sh.st.virtual_connected());
         // Живые метрики (от подключённой платы / виртуальной платы)
         ui.columns(4, |c| {
-            let tick_str = sh.st.vsnap.map(|s| fmt::uptime((s.tick_ms / 1000) as u64)).unwrap_or_else(|| "—".into());
+            let tick_str = snap.map(|s| fmt::uptime((s.tick_ms / 1000) as u64)).unwrap_or_else(|| "—".into());
             metric_card(&mut c[0], sh, "Тик / аптайм", &tick_str, "HAL tick (1 кГц)");
 
-            let wdt = sh.st.vsnap.map(|s| format!("{} сбросов", s.iwdg_kicks)).unwrap_or_else(|| "—".into());
-            metric_card(&mut c[1], sh, "Сторож IWDG1", &wdt, "таймаут ~2000 мс (LSI 32 кГц)");
+            let wdt = snap.map(|s| format!("{} обслуживаний", s.iwdg_kicks)).unwrap_or_else(|| "—".into());
+            metric_card(&mut c[1], sh, "Сторож IWDG1", &wdt, "виртуальная плата");
 
             let (ok_c, err_c) = sh
                 .st
@@ -53,7 +55,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                 .and_then(|s| s.link_stats.as_ref())
                 .map(|l| (l.frames_ok.to_string(), format!("CRC {} · кадр {}", l.crc_errors, l.frame_errors)))
                 .unwrap_or_else(|| ("—".into(), "нет подключения".into()));
-            metric_card(&mut c[2], sh, "Кадры UgctlNet", &ok_c, &err_c);
+            metric_card(&mut c[2], sh, "Кадры TCP", &ok_c, &err_c);
 
             let role_s = sh.st.param("board_role").unwrap_or("—").to_string();
             let j_s = sh.st.param("board_jumper_state").unwrap_or("—").to_string();
@@ -61,6 +63,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         });
 
         ui.add_space(8.0);
+        ui.collapsing("Справочно · проектная конфигурация FreeRTOS и схема задач",|ui|{
         ui.columns(2, |cols| {
             card(&mut cols[0], &p, "Задачи FreeRTOS и стеки", |ui| {
                 egui::Grid::new("rtos_tasks").num_columns(5).spacing([10.0, 6.0]).striped(true).show(ui, |ui| {
@@ -112,6 +115,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         ui.add_space(8.0);
         card(ui, &p, "Поток данных и задач прошивки (нажмите на блок — открыть в редакторе)", |ui| {
             draw_flow(ui, sh, st);
+        });
         });
     });
 }
@@ -253,5 +257,114 @@ fn draw_flow(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             st.selected_node = Some(id);
             sh.act(Act::OpenEditor(file.into(), Some(anchor.into())));
         }
+    }
+}
+
+fn timing(ui: &mut egui::Ui, points: &[(u32, u32)]) {
+    if points.is_empty() {
+        return;
+    }
+    let max = points.iter().map(|p| p.0.max(p.1)).max().unwrap_or(1).max(1);
+    let elapsed = points.iter().map(|p| p.1 as u64).sum::<u64>() / points.len() as u64;
+    let last = points[points.len() - 1];
+    ui.label(format!(
+        "Период {} мкс · работа {} мкс · среднее {} мкс · {} замеров",
+        last.0,
+        last.1,
+        elapsed,
+        points.len()
+    ));
+    let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 68.), egui::Sense::hover());
+    let dx = r.width() / points.len() as f32;
+    for (n, (period, work)) in points.iter().enumerate() {
+        let x = r.left() + n as f32 * dx;
+        for (v, c) in [(*period, ui.visuals().weak_text_color()), (*work, ui.visuals().hyperlink_color)] {
+            let h = (v as f32 / max as f32 * r.height()).max(1.);
+            ui.painter().vline(x, r.bottom() - h..=r.bottom(), Stroke::new(dx.clamp(1., 6.), c));
+        }
+    }
+    ui.small("Слева направо по замерам. Серый — период, цветной — работа. SWD показывает выборки.");
+}
+
+fn value(v: u32) -> String {
+    if v == u32::MAX {
+        "—".into()
+    } else {
+        v.to_string()
+    }
+}
+fn execution(ui: &mut egui::Ui, sh: &Shared) {
+    let s = &sh.st;
+    if s.virtual_connected() {
+        card(ui, &sh.pal, "Виртуальная плата · app_step_10ms на компьютере", |ui| {
+            timing(ui, &crate::core::vboard::timings());
+        });
+    }
+    if let Some(swd) = s.swd.as_ref().filter(|x| !x.sim) {
+        if let Some((_, _, Some(flags))) = swd.regs.iter().find(|r| r.1 == crate::core::catalog::reg::RCC_RSR) {
+            ui.label(format!("SWD · RCC_RSR 0x{flags:08X} · {}", crate::core::catalog::rsr_reasons(*flags).join(", ")));
+        }
+        if let Some((c, h, _, _)) = swd.faults {
+            ui.label(format!("CFSR 0x{c:08X} · HFSR 0x{h:08X} · {}", crate::core::openocd::cfsr_ru(c).join(", ")));
+        }
+        if let Some(report) = &swd.report {
+            let d = &report.0;
+            card(ui, &sh.pal, if d[2] == 1 { "SWD · FreeRTOS" } else { "SWD · суперцикл" }, |ui| {
+                timing(ui, &swd.timing.iter().copied().collect::<Vec<_>>());
+                ui.label(format!(
+                    "Сеть {} мкс · минимум MSP {} Б · свободная куча {} Б · минимум {} Б · PVD {}",
+                    value(d[5]),
+                    value(d[6]),
+                    value(d[7]),
+                    value(d[8]),
+                    value(d[11])
+                ));
+                ui.label(format!(
+                    "Счётчики IRQ 0…7   {}",
+                    d[12..20].iter().map(|x| value(*x)).collect::<Vec<_>>().join("   ")
+                ));
+                if d[2] == 1 {
+                    ui.label(format!("В очереди {} · ждут мьютекс {}", value(d[9]), value(d[10])));
+                    for t in d[20..].chunks_exact(6).filter(|a| a[0] != u32::MAX) {
+                        let name: Vec<_> =
+                            t[..3].iter().flat_map(|v| v.to_le_bytes()).take_while(|v| *v != 0).collect();
+                        let state = ["выполняется", "готова", "ожидает", "приостановлена", "удалена"]
+                            .get(t[3] as usize)
+                            .unwrap_or(&"—");
+                        let cpu = if t[4] <= 1000 { format!("{:.1} %", t[4] as f32 / 10.) } else { "—".into() };
+                        ui.monospace(format!(
+                            "{} · {state} · CPU {cpu} · минимум стека {} Б",
+                            String::from_utf8_lossy(&name),
+                            value(t[5])
+                        ));
+                    }
+                }
+            });
+        } else {
+            hint(
+                ui,
+                &sh.pal,
+                "Режим ядра не подтверждён. Нужны сверенный ELF и снимок g_h7_diag из tools/diagnostics.",
+            );
+        }
+    }
+    if s.link.is_some() {
+        ui.label(format!(
+            "TCP · среднее {:.2} мс · пик {:.2} мс · ошибок {}",
+            s.link_q.avg_ms, s.link_q.max_ms, s.link_q.err
+        ));
+    }
+    for l in s
+        .log
+        .iter()
+        .rev()
+        .filter(|l| {
+            l.text.contains("FAULT_PREV:")
+                || l.text.contains("BOOT: reset_flags=")
+                || l.text.contains("RTOS: tasks created")
+        })
+        .take(4)
+    {
+        ui.monospace(format!("{:.2} с · {:?} · {}", l.t, l.src, l.text));
     }
 }

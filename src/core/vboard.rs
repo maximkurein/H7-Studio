@@ -265,6 +265,7 @@ impl Api {
 
 /// Код прошивки один на процесс (глобальные переменные C): всё идёт через этот замок.
 struct Core {
+    timing: super::diag::Timing,
     api: Option<Api>,
     t0: Instant,
     log_tail: Vec<u8>,
@@ -279,7 +280,7 @@ fn with_core<R>(f: impl FnOnce(&mut Core, &Api) -> R) -> Option<R> {
         let api = Some(Api::builtin());
         #[cfg(no_vboard)]
         let api = None;
-        Core { api, t0: Instant::now(), log_tail: vec![] }
+        Core { api, t0: Instant::now(), timing: Default::default(), log_tail: vec![] }
     });
     let api_ptr: *const Api = c.api.as_ref()? as *const Api;
     // SAFETY: `api` живёт внутри `c` и не заменяется во время `f`; вызовы C сериализованы мьютексом CORE.
@@ -337,11 +338,27 @@ pub fn external_interrupt() {
 
 /// Перезапуск виртуальной платы с перемычкой `pg14` (backup-регистры сохраняются).
 pub fn reset(pg14: Pg14) {
-    let _ = with_core(|c, api| unsafe { (api.vb_reset)(pg14.code(), c.t0.elapsed().as_millis() as u32 + 1000) });
+    let _ = with_core(|c, api| unsafe {
+        c.timing = Default::default();
+        (api.vb_reset)(pg14.code(), c.t0.elapsed().as_millis() as u32 + 1000)
+    });
 }
 
 fn step() {
-    let _ = with_core(|_, api| unsafe { (api.vb_step_10ms)() });
+    let _ = with_core(|c, api| {
+        let start = Instant::now();
+        // SAFETY: with_core holds the lock throughout the C call.
+        unsafe { (api.vb_step_10ms)() };
+        c.timing.record(start, start.elapsed().as_micros().min(u32::MAX as u128) as u32);
+    });
+}
+
+pub fn timings() -> Vec<(u32, u32)> {
+    CORE.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|c| c.timing.points.iter().copied().collect())
+        .unwrap_or_default()
 }
 
 fn collect_c_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -402,9 +419,15 @@ pub fn rebuild_live(fw_dir: &Path, pg14: Pg14) -> Result<ReloadInfo, String> {
 
     {
         let mut g = CORE.lock().unwrap_or_else(|e| e.into_inner());
-        let c = g.get_or_insert_with(|| Core { api: None, t0: Instant::now(), log_tail: vec![] });
+        let c = g.get_or_insert_with(|| Core {
+            api: None,
+            t0: Instant::now(),
+            timing: Default::default(),
+            log_tail: vec![],
+        });
         c.api = Some(new_api);
         c.log_tail.clear();
+        c.timing = Default::default();
         if let Some(api) = c.api.as_ref() {
             unsafe {
                 (api.vb_reset)(pg14.code(), c.t0.elapsed().as_millis() as u32 + 1000);

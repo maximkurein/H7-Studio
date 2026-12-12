@@ -1,0 +1,4 @@
+interface:
+  display_name: "H7 Studio"
+  short_description: "Отладка H743, виртуальная плата, SWD и осциллограф"
+  default_prompt: "Используй $h7-studio для проверки H7 Studio по ROADMAP.md и отдели результаты виртуальной платы от проверок на STM32H743."

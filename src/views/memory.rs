@@ -13,12 +13,15 @@ enum Tab {
     #[default]
     Map,
     Vectors,
+    Boot,
+    Reference,
 }
 
 #[derive(Default)]
 pub struct St {
     tab: Tab,
     only_used: bool,
+    filter: String,
 }
 
 pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
@@ -30,17 +33,22 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             "Память и векторы",
             "Распределение Flash/SRAM/MPU для STM32H743ZIT6 (ETH DMA в D2 SRAM, .noinit fault_record, RTC BKP0R) и таблица векторов NVIC.",
         );
-        ui.horizontal(|ui| {
+        super::image::bar(ui,sh);
+        ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut st.tab, Tab::Map, "Карта памяти и секции");
             ui.selectable_value(&mut st.tab, Tab::Vectors, "Векторы прерываний (NVIC)");
+            ui.selectable_value(&mut st.tab,Tab::Boot,"Старт и сброс");
+            ui.selectable_value(&mut st.tab,Tab::Reference,"Справочник H743");
             if ui.button("Открыть fault_record.c в редакторе").clicked() {
                 sh.act(Act::OpenEditor("app/diag/fault_record.c".into(), Some("ugctl_fault_record".into())));
             }
         });
         ui.add_space(6.0);
         match st.tab {
-            Tab::Map => map_tab(ui, sh),
-            Tab::Vectors => vectors_tab(ui, sh, st),
+            Tab::Map => if let Some(img)=&sh.st.image {super::image::map(ui,sh,img,&mut st.filter)}else{ui.label("Для точных размеров откройте ELF. Ниже справочные оценки.");map_tab(ui,sh)},
+            Tab::Vectors => super::image::vectors(ui,sh),
+            Tab::Boot=>if let Some(img)=&sh.st.image{super::image::boot(ui,sh,img)}else{ui.label("Откройте ELF, чтобы увидеть адреса начального стека и старта.");},
+            Tab::Reference=>{ui.label("Справочная конфигурация. Значения не считаны с контроллера.");map_tab(ui,sh);vectors_tab(ui,sh,st)},
         }
     });
 }

@@ -16,3 +16,5 @@ pub mod settings;
 pub mod state;
 pub mod swd;
 pub mod tune;
+pub mod image;
+pub mod scope;

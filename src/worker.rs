@@ -5,12 +5,13 @@ use crate::core::bridge::{self, Bridge};
 use crate::core::catalog::{self, reg, Role};
 use crate::core::client::{self, Client, Exchange};
 use crate::core::frame::{self, ReadData};
-use crate::core::node;
 use crate::core::openocd::{OcdConfig, OpenOcd};
 use crate::core::pb::{self, DeviceNode, GetBlockStatusResponse};
+use crate::core::scope::Point;
 use crate::core::serial::LogPort;
 use crate::core::session::Session;
 use crate::core::vboard::{self, Pg14, Snapshot, VBoard, VEvent};
+use crate::core::{elf, node};
 use eframe::egui;
 use prost::Message;
 use std::collections::VecDeque;
@@ -76,6 +77,11 @@ pub struct Check {
 
 #[derive(Clone, Debug, Default)]
 pub struct SwdView {
+    pub report: Option<crate::core::diag::Report>,
+    pub timing: VecDeque<(u32, u32)>,
+    pub verified: Option<Result<usize, String>>,
+    pub vectors: Option<(u32, Vec<u32>)>,
+    pub frames: Vec<String>,
     pub desc: String,
     pub state: String,
     pub sim: bool,
@@ -187,8 +193,21 @@ impl WriteRec {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct Trial {
+    pub time: String,
+    pub generation: u32,
+    pub ms: f64,
+    pub temp: f64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct State {
+    pub trial: Option<Result<Trial, String>>,
+    pub points: VecDeque<Arc<Point>>,
+    pub image: Option<Arc<elf::Image>>,
+    pub image_error: Option<String>,
+    pub stale: bool,
     /// Адрес, к которому подключены, и подключены ли к виртуальной плате.
     pub link: Option<String>,
     pub link_virtual: bool,
@@ -297,6 +316,7 @@ pub enum Job {
     VReset(Pg14),
     /// Горячая пересборка `app/` в DLL и подмена виртуальной платы без перезапуска студии.
     VRebuild(std::path::PathBuf, Pg14),
+    Trial,
     VTest(std::path::PathBuf),
     VTemp(f32),
     VStopSignal,
@@ -319,6 +339,10 @@ pub enum Job {
     SwdSim,
     SwdStop,
     SwdCmd(&'static str),
+    Image(Option<(std::path::PathBuf, std::path::PathBuf)>),
+    Verify,
+    Vectors,
+    SourceStep(elf::Action),
     SwdStep,
     SwdBpSet(u32),
     SwdBpClr(u32),
@@ -414,6 +438,7 @@ struct Io {
     vboard_source: Option<(std::path::PathBuf, u64)>,
     log_sink: Arc<Mutex<Vec<String>>>,
     log_port: Option<LogPort>,
+    gdb_port: u16,
     ocd: Option<OpenOcd>,
     timeout: Duration,
     poll: Duration,
@@ -458,6 +483,7 @@ impl Io {
             }),
             log_sink: Arc::new(Mutex::new(vec![])),
             log_port: None,
+            gdb_port: 0,
             ocd: None,
             timeout: Duration::from_millis(timeout_ms.max(100)),
             poll: Duration::from_millis(poll_ms),
@@ -605,11 +631,15 @@ impl Io {
                     ses.log("V", l);
                 }
             }
+            let mut captured = vec![];
             self.edit(|st| {
                 st.vsnap = Some(snap);
                 push_log(st, t, LogSrc::Virtual, lines);
-                push_vboard_events(st, t, events);
+                push_vboard_events(st, t, events, &mut captured);
             });
+            for point in captured {
+                self.sample(point);
+            }
         }
         let lines: Vec<String> = std::mem::take(&mut *self.log_sink.lock().unwrap_or_else(|e| e.into_inner()));
         if !lines.is_empty() {
@@ -644,10 +674,90 @@ impl Io {
                 ses.flush();
             }
         }
-        if self.ocd.is_some() && self.last_swd.elapsed() > Duration::from_millis(700) {
+        if self.last_swd.elapsed() > Duration::from_millis(700) {
+            let image = self.st.lock().unwrap_or_else(|e| e.into_inner()).image.clone();
+            if let Some(img) = image {
+                let stale = img.stale();
+                if !img.current() {
+                    self.edit(|st| {
+                        st.image = None;
+                        st.image_error = Some("ELF изменён. Загрузите заново".into());
+                        if let Some(s) = &mut st.swd {
+                            s.report = None;
+                            s.timing.clear();
+                            s.verified = None;
+                            s.frames.clear()
+                        }
+                    });
+                } else if self.st.lock().unwrap_or_else(|e| e.into_inner()).stale != stale {
+                    self.edit(|st| st.stale = stale);
+                }
+            }
             self.last_swd = Instant::now();
             self.swd_read();
         }
+    }
+
+    fn read_vectors(&mut self) -> Result<(u32, Vec<u32>), String> {
+        let o = self.ocd.as_mut().ok_or("Нужен ST-Link")?;
+        if o.read_words(reg::DBGMCU_IDCODE, 1)?[0] & 0xfff != reg::DEV_ID_H743 {
+            return Err("Проверьте модель STM32H743".into());
+        }
+        let base = o.read_words(0xe000ed08, 1)?[0];
+        let allowed = crate::core::h743::MEM_REGIONS
+            .iter()
+            .any(|r| base >= r.start && base.saturating_add(166 * 4) <= r.start + r.size_kb * 1024);
+        if !allowed || base & 0x7f != 0 {
+            return Err(format!("VTOR 0x{base:08X} вне поддерживаемой памяти"));
+        }
+        Ok((base, o.read_words(base, 166)?))
+    }
+
+    fn image_job(&mut self, action: Option<elf::Action>) -> Result<(), String> {
+        let img = {
+            let st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+            if action.is_some() && !st.swd.as_ref().is_some_and(|s| matches!(s.verified, Some(Ok(_)))) {
+                return Err("Сначала сверьте Flash с ELF".into());
+            }
+            st.image.clone().ok_or("Откройте ELF")?
+        };
+        let o = self.ocd.as_mut().ok_or("Нужна реальная плата")?;
+        if !img.current() {
+            return Err("ELF изменён. Загрузите снова".into());
+        }
+        if o.read_words(reg::DBGMCU_IDCODE, 1)?[0] & 0xfff != reg::DEV_ID_H743 {
+            return Err("Чип не соответствует H743".into());
+        }
+        if let Some(a) = action {
+            if img.stale() {
+                return Err("Исходники новее ELF".into());
+            }
+            if o.state() != "halted" {
+                return Err("Сначала остановите ядро (F6)".into());
+            }
+            let frames = elf::gdb(o, self.gdb_port, &img, a);
+            if o.state() != "halted" {
+                o.eval("halt")?;
+            }
+            self.swd_read();
+            let frames = frames?;
+            self.edit(|st| {
+                if let Some(s) = &mut st.swd {
+                    s.frames = frames
+                }
+            });
+        } else {
+            let count = img.compare(|a, n| o.read_words(a, n))?;
+            if !img.current() {
+                return Err("ELF изменился во время сверки".into());
+            }
+            self.edit(|st| {
+                if let Some(s) = &mut st.swd {
+                    s.verified = Some(Ok(count))
+                }
+            });
+        }
+        Ok(())
     }
 
     fn job(&mut self, j: Job) {
@@ -736,6 +846,10 @@ impl Io {
                 self.devices();
                 self.toast(Tone::Info, format!("Виртуальная плата перезапущена: {}", pg14.label()));
             }
+            Job::Trial => {
+                let result = self.trial();
+                self.edit(|s| s.trial = Some(result));
+            }
             Job::VTest(path) => {
                 if !self.virtual_connected() {
                     self.toast(Tone::Warn, "Для автопроверки подключите виртуальную плату");
@@ -785,7 +899,61 @@ impl Io {
                 self.log_port = None;
                 self.edit(|st| st.log_port = None);
             }
+            Job::Image(file) => {
+                self.busy(Some("ELF и DWARF"));
+                let result = file.map(|(path, root)| elf::Image::load(path, &root)).transpose();
+                self.edit(|st| {
+                    if let Some(s) = &mut st.swd {
+                        s.report = None;
+                        s.timing.clear();
+                        s.verified = None;
+                        s.frames.clear();
+                    }
+                    st.image_error = result.as_ref().err().cloned();
+                    st.image = result.ok().flatten().map(Arc::new);
+                    st.stale = st.image.as_ref().is_some_and(|img| img.stale());
+                });
+                self.busy(None);
+            }
+            Job::Verify | Job::SourceStep(_) => {
+                let action = if let Job::SourceStep(a) = j { Some(a) } else { None };
+                self.busy(Some(if action.is_some() { "GDB" } else { "Сверка Flash" }));
+                self.edit(|st| {
+                    if let Some(s) = &mut st.swd {
+                        s.frames.clear();
+                        if action.is_none() {
+                            s.report = None;
+                            s.timing.clear();
+                            s.verified = None
+                        }
+                    }
+                });
+                if let Err(e) = self.image_job(action) {
+                    if action.is_none() {
+                        self.edit(|st| {
+                            if let Some(s) = &mut st.swd {
+                                s.verified = Some(Err(e.clone()))
+                            }
+                        });
+                    }
+                    self.toast(Tone::Err, e);
+                }
+                self.busy(None);
+            }
+            Job::Vectors => {
+                let r = self.read_vectors();
+                if let Err(e) = &r {
+                    self.toast(Tone::Err, e.clone());
+                }
+                self.edit(|st| {
+                    if let Some(s) = &mut st.swd {
+                        s.vectors = r.ok()
+                    }
+                });
+            }
             Job::SwdStart(cfg) => {
+                self.gdb_port = cfg.gdb_port;
+                self.edit(|st| st.swd = None);
                 self.busy(Some("запуск OpenOCD"));
                 self.ocd = None;
                 match OpenOcd::start(&cfg) {
@@ -1679,6 +1847,29 @@ impl Io {
     }
 
     /// Тихий READ (без записи в журнал обмена) для наблюдения и регулировки.
+    fn trial(&mut self) -> Result<Trial, String> {
+        if !self.virtual_connected() || !matches!(self.vb.as_ref().map(|v| v.pg14), Some(Pg14::Low)) {
+            return Err("Нужна встроенная виртуальная БУ".into());
+        }
+        let id = "bu_temperature_sensor_1";
+        let (mut ms, mut temp) = (0., 0.);
+        for _ in 0..10 {
+            let (r, t) = self.read_quiet(id)?;
+            let d = frame::decode_read_data(&r.read_data)
+                .filter(|d| r.status == 1 && d.crc_ok)
+                .ok_or("Ошибка статуса или CRC")?;
+            temp += frame::value_for(id, &d).ok_or("Нет температуры")?;
+            ms += t;
+        }
+        let generation = self.st.lock().unwrap_or_else(|e| e.into_inner()).vboard_gen;
+        Ok(Trial {
+            time: chrono::Local::now().format("%F %T%.3f").to_string(),
+            generation,
+            ms: ms / 10.,
+            temp: temp / 10.,
+        })
+    }
+
     fn read_quiet(&mut self, id: &str) -> Result<(pb::CommandResponse, f64), String> {
         let bt = self.block_type();
         let req =
@@ -1694,6 +1885,22 @@ impl Io {
         client::decode_command(&ex).map(|r| (r, ex.ms))
     }
 
+    fn sample(&mut self, p: Point) {
+        if let Some(session) = &mut self.session {
+            if let Err(e) = session.point(&p) {
+                self.session = None;
+                self.edit(|s| s.session_dir = None);
+                self.toast(Tone::Err, format!("Запись остановлена: {e}"));
+            }
+        }
+        self.edit(|s| {
+            s.points.push_back(Arc::new(p));
+            while s.points.len() > 4096 {
+                s.points.pop_front();
+            }
+        });
+    }
+
     fn watch_poll(&mut self) {
         for id in self.watch.clone() {
             if self.client.is_none() {
@@ -1701,11 +1908,23 @@ impl Io {
             }
             let res = self.read_quiet(&id);
             let t = self.now();
+            let mut point = None;
             self.edit(|st| {
                 let Some(w) = st.watch.iter_mut().find(|w| w.id == id) else { return };
                 w.t = t;
                 apply_read(w, &res);
+                let valid = w.ok && w.crc_ok;
+                point = Some(Point {
+                    t,
+                    id: id.clone(),
+                    value: w.value.filter(|v| valid && v.is_finite()),
+                    event: if valid { String::new() } else { w.text.clone() },
+                    error: !valid,
+                });
             });
+            if let Some(p) = point {
+                self.sample(p);
+            }
         }
     }
 
@@ -1799,6 +2018,14 @@ impl Io {
         }
         let link_ok = ex.err.is_none() || self.expect_close;
         let diff = if tag == frame::TAG_SEND_COMMAND && ex.err.is_none() { self.shadow_diff(&ex) } else { None };
+        let event = if external {
+            format!("UGCTL · {what}")
+        } else if !ok || tag == frame::TAG_SEND_COMMAND {
+            what.to_string()
+        } else {
+            String::new()
+        };
+        self.sample(Point::rtt(t, ex.ms, event, !ok || diff.is_some()));
         let txn = Txn {
             t,
             tag,
@@ -2211,6 +2438,13 @@ impl Io {
         o.set_read_timeout(Duration::from_secs(2));
         let state = o.state();
         let idcode = o.read_words(reg::DBGMCU_IDCODE, 1).ok().map(|v| v[0]);
+        let image = {
+            let st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+            st.image
+                .clone()
+                .filter(|_| st.swd.as_ref().is_some_and(|s| s.idcode == idcode && matches!(s.verified, Some(Ok(_)))))
+        };
+        let report = image.and_then(|i| crate::core::diag::Report::read(&i, o));
         let list: [(&str, u32); 8] = [
             ("RCC_RSR — причина сброса", reg::RCC_RSR),
             ("GPIOG_IDR — PG14 перемычка, PG0..8 стробы", reg::GPIOG_IDR),
@@ -2239,15 +2473,32 @@ impl Io {
         let log = o.log_tail(40);
         self.edit(|st| {
             if let Some(s) = &mut st.swd {
+                if s.core_regs != core_regs || state != "halted" {
+                    s.frames.clear();
+                }
+                if s.idcode != idcode {
+                    s.report = None;
+                    s.timing.clear();
+                    s.verified = None;
+                    s.vectors = None;
+                }
+                if let Some(r) = &report {
+                    if r.0[3] != u32::MAX
+                        && r.0[4] != u32::MAX
+                        && s.report.as_ref().is_none_or(|old| old.0[1] != r.0[1])
+                    {
+                        s.timing.push_back((r.0[3], r.0[4]));
+                        if s.timing.len() > 240 {
+                            s.timing.pop_front();
+                        }
+                    }
+                }
+                s.report = report;
                 s.state = state;
                 s.idcode = idcode;
                 s.regs = regs;
-                if !core_regs.is_empty() {
-                    s.core_regs = core_regs;
-                }
-                if !disasm.is_empty() {
-                    s.disasm = disasm;
-                }
+                s.core_regs = core_regs;
+                s.disasm = disasm;
                 s.log = log;
             }
         });
@@ -2301,7 +2552,7 @@ fn describe_request(tag: u8, tx: &[u8]) -> String {
     }
 }
 
-fn push_vboard_events(st: &mut State, t: f64, events: Vec<VEvent>) {
+fn push_vboard_events(st: &mut State, t: f64, events: Vec<VEvent>, captured: &mut Vec<Point>) {
     for ev in events {
         match ev {
             VEvent::Connected(peer) => {
@@ -2320,6 +2571,7 @@ fn push_vboard_events(st: &mut State, t: f64, events: Vec<VEvent>) {
                     err: (rx.len() < frame::HEADER).then(|| "соединение закрыто (ошибка кадра)".into()),
                 };
                 let (result, ok) = summarize(&ex);
+                captured.push(Point::rtt(t, ms, format!("Внешний · {what}"), !ok));
                 let line = format!("RPC [{peer}] {what} → {result} ({ms:.1} мс)");
                 push_log(st, t, LogSrc::External, vec![line]);
                 st.txns.push_back(Txn {
@@ -2420,6 +2672,8 @@ pub fn fmt_value(v: f64) -> String {
 }
 
 fn apply_read(w: &mut WatchItem, res: &Result<(pb::CommandResponse, f64), String>) {
+    w.value = None;
+    w.crc_ok = true;
     match res {
         Ok((r, ms)) => {
             w.ms = *ms;
@@ -2543,6 +2797,43 @@ mod tests {
         assert!(!st.virtual_connected());
         st.link = None;
         assert!(!st.virtual_connected());
+    }
+
+    #[test]
+    fn record_two_virtual_sessions() {
+        if !vboard::AVAILABLE {
+            return;
+        }
+        let _guard = vboard::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let w = Worker::spawn(egui::Context::default(), 1000, 0);
+        w.send(Job::ConnectVirtual { port: 51949, pg14: Pg14::Low, fw_dir: String::new() });
+        wait(&w, 15., "виртуальная связь", |s| s.virtual_connected());
+        let id = "bu_temperature_sensor_1";
+        w.send(Job::Trial);
+        let sample = wait(&w, 5., "10 чтений", |s| s.trial.is_some());
+        assert!(sample.trial.unwrap().unwrap().ms >= 0.);
+        w.send(Job::WatchMs(100));
+        w.send(Job::WatchSet(vec![id.into()]));
+        let mut values = vec![];
+        for temp in [24., 31.] {
+            w.send(Job::VTemp(temp));
+            w.send(Job::Record(true));
+            let started = wait(&w, 5., "начало записи", |s| s.session_dir.is_some());
+            let path = std::path::PathBuf::from(started.session_dir.unwrap());
+            w.send(Job::Status);
+            let start = started.points.back().map_or(0., |p| p.t);
+            wait(&w, 5., "датчик", |s| {
+                s.points.iter().filter(|p| p.t > start && p.id == id && p.value.is_some()).count() >= 2
+            });
+            w.send(Job::Record(false));
+            wait(&w, 5., "конец записи", |s| s.session_dir.is_none());
+            let data = crate::core::scope::load(&path.join("scope.jsonl")).unwrap();
+            assert!(data.iter().any(|p| p.id == crate::core::scope::RTT));
+            values.push(data.iter().rev().find(|p| p.id == id).unwrap().value.unwrap());
+            std::fs::remove_dir_all(path).unwrap();
+        }
+        assert!(values[1] > values[0], "{values:?}");
+        w.send(Job::VStop);
     }
 
     #[test]

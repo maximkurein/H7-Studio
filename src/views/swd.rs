@@ -4,8 +4,8 @@
 
 use crate::app::{Act, Shared};
 use crate::core::catalog::{self, reg};
-use crate::core::editor;
 use crate::core::openocd::cfsr_ru;
+use crate::core::{editor, elf::Action};
 use crate::fmt::bin_groups;
 use crate::theme::mix;
 use crate::widgets::*;
@@ -76,7 +76,10 @@ pub struct St {
 
 impl St {
     pub fn snippet(&self) -> String {
-        self.active_tab.and_then(|n| self.tabs.get(n)).map(|t| super::assistant::snippet(&t.rel, &t.lines, t.highlight)).unwrap_or_default()
+        self.active_tab
+            .and_then(|n| self.tabs.get(n))
+            .map(|t| super::assistant::snippet(&t.rel, &t.lines, t.highlight))
+            .unwrap_or_default()
     }
 
     fn ensure_scanned(&mut self, root: &Path) {
@@ -241,17 +244,47 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             }
             st.seen_regs.clone_from(&s.core_regs);
         }
-        // Автооткрытие в редакторе при остановке (если включён чекбокс)
-        if sh.cfg.zed_follow && halted {
-            let pc = s.core_regs.iter().find(|r| r.0 == "pc").map(|r| r.1);
-            if pc.is_some() && pc != st.last_zed_pc {
-                st.last_zed_pc = pc;
-                if let Some(tab) = st.active_tab.and_then(|i| st.tabs.get(i)) {
-                    sh.act(Act::OpenEditor(tab.rel.clone(), tab.highlight.map(|n| n.to_string())));
+        let pc = s.core_regs.iter().find(|r| r.0 == "pc").map(|r| r.1).filter(|_| halted && super::image::matched(sh));
+        if pc != st.last_zed_pc {
+            st.last_zed_pc = pc;
+            if let Some(a) = pc {
+                if let Some((file, n)) = sh.st.image.as_ref().and_then(|i| i.location(a)) {
+                    if let Some(root) = fw_dir.as_deref() {
+                        st.open_tab(root, file, Some(*n));
+                        st.pane = Pane::Sources;
+                        if sh.cfg.zed_follow {
+                            sh.act(Act::OpenEditor(file.clone(), Some(n.to_string())))
+                        }
+                    }
+                } else {
+                    st.pane = Pane::Disassembly;
                 }
             }
         }
+    } else {
+        st.last_zed_pc = None;
     }
+    let ready = halted && super::image::matched(sh) && sh.st.busy.is_none();
+    let bp = |st: &St| {
+        parse_addr(&st.bp_input).or_else(|| {
+            if !super::image::matched(sh) {
+                return None;
+            }
+            let img = sh.st.image.as_ref()?;
+            if !st.bp_input.trim().is_empty() {
+                return img.function(st.bp_input.trim());
+            }
+            let tab = st.tabs.get(st.active_tab?)?;
+            img.line_addr(&tab.rel, tab.highlight?)
+        })
+    };
+    let toggle = |a: u32| {
+        if sh.st.swd.as_ref().is_some_and(|s| s.breaks.contains(&(a & !1))) {
+            sh.job(Job::SwdBpClr(a))
+        } else {
+            sh.job(Job::SwdBpSet(a))
+        }
+    };
 
     // Горячие клавиши F5/F6/F9/F10/F11/Shift+F5
     if sh.st.busy.is_none() {
@@ -274,10 +307,12 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                 (false, egui::Key::F5) if halted => sh.job(Job::SwdCmd("resume")),
                 (true, egui::Key::F5) if swd_connected => sh.job(Job::SwdStop),
                 (false, egui::Key::F6) if swd_connected && !halted => sh.job(Job::SwdCmd("halt")),
-                (false, egui::Key::F10) | (false, egui::Key::F11) if swd_connected => sh.job(Job::SwdStep),
+                (false, egui::Key::F10) if ready => sh.job(Job::SourceStep(Action::Over)),
+                (false, egui::Key::F11) if ready => sh.job(Job::SourceStep(Action::Into)),
+                (true, egui::Key::F11) if ready => sh.job(Job::SourceStep(Action::Out)),
                 (false, egui::Key::F9) if swd_connected => {
-                    if let Some(addr) = parse_addr(&st.bp_input) {
-                        sh.job(Job::SwdBpSet(addr));
+                    if let Some(addr) = bp(st) {
+                        toggle(addr);
                     }
                 }
                 _ => {}
@@ -292,6 +327,41 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         "Шаг идёт по инструкциям и исходнику. F5 продолжить, F6 пауза, F10/F11 шаг, F9 точка останова, Shift+F5 отключить. OpenOCD также отдаёт GDB :3333.",
     );
 
+    super::image::bar(ui, sh);
+    if let Some(s) = sh.st.swd.as_ref().filter(|_| halted) {
+        if let Some((_, pc)) = s.core_regs.iter().find(|r| r.0 == "pc") {
+            ui.horizontal_wrapped(|ui| {
+                ui.monospace(format!("PC 0x{pc:08X}"));
+                if let Some(img) = sh.st.image.as_ref().filter(|_| ready) {
+                    if let Some((f, l)) = img.location(*pc) {
+                        if ui.link(format!("{f}:{l}")).clicked() {
+                            if let Some(root) = &fw_dir {
+                                st.open_tab(root, f, Some(*l));
+                                st.pane = Pane::Sources;
+                            }
+                        }
+                    }
+                    if let Some((asm, _)) = img.lines.get(pc) {
+                        ui.monospace(asm);
+                    }
+                }
+            });
+        }
+        for frame in &s.frames {
+            let target = frame.rsplit_once(" at ").and_then(|(_, loc)| loc.rsplit_once(':')).and_then(|(file, n)| {
+                let root = fw_dir.as_ref()?;
+                Some((crate::core::elf::relative(root, file)?, n.parse::<usize>().ok()?))
+            });
+            if let (Some((file, n)), Some(root)) = (target, fw_dir.as_ref()) {
+                if ui.link(frame).clicked() {
+                    st.open_tab(root, &file, Some(n));
+                    st.pane = Pane::Sources;
+                }
+            } else {
+                ui.monospace(frame);
+            }
+        }
+    }
     let help_lbl = if st.help {
         "✕ Скрыть описание SWD"
     } else {
@@ -397,14 +467,23 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             if ui.add_enabled(on, egui::Button::new("Сброс")).clicked() {
                 sh.job(Job::SwdCmd("reset run"));
             }
-            if ui.add_enabled(on, egui::Button::new("В функцию  F11")).clicked() {
-                sh.job(Job::SwdStep);
+            if ui.add_enabled(on, egui::Button::new("Инструкция")).clicked() {
+                sh.job(Job::SwdStep)
             }
-            if ui.add_enabled(on, egui::Button::new("Строка  F10")).clicked() {
-                sh.job(Job::SwdStep);
-            }
-            if ui.add_enabled(on, egui::Button::new("Выйти  Shift+F11")).clicked() {
-                sh.job(Job::SwdStep);
+            for (name, action) in [
+                ("В функцию  F11", Action::Into),
+                ("Строка  F10", Action::Over),
+                ("Выйти  Shift+F11", Action::Out),
+                ("Стек GDB", Action::Stack),
+            ] {
+                if ui
+                    .add_enabled(ready, egui::Button::new(name))
+                    .on_disabled_hover_text("Нужны актуальный ELF, сверенная Flash и остановленное ядро H743")
+                    .on_hover_text("Использует порт OpenOCD. Отключите внешний GDB.")
+                    .clicked()
+                {
+                    sh.job(Job::SourceStep(action))
+                }
             }
             if on && ui.button("⟳").on_hover_text("Прочитать регистры сейчас").clicked() {
                 sh.job(Job::SwdRead);
@@ -435,13 +514,13 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             ui.add(
                 egui::TextEdit::singleline(&mut st.bp_input)
                     .desired_width(290.0)
-                    .hint_text("адрес: 0x08001234 (для HW breakpoint)"),
+                    .hint_text("адрес, функция или пусто для строки"),
             );
-            let parsed = parse_addr(&st.bp_input);
-            if ui.add_enabled(swd_connected && parsed.is_some(), egui::Button::new("Точка останова")).clicked()
+            let parsed = bp(st);
+            if ui.add_enabled(swd_connected && parsed.is_some(), egui::Button::new("Точка вкл/выкл · F9")).clicked()
             {
                 if let Some(a) = parsed {
-                    sh.job(Job::SwdBpSet(a));
+                    toggle(a);
                 }
             }
             if let Some(s) = &sh.st.swd {
@@ -832,7 +911,18 @@ fn disasm_pane(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     };
 
     card(ui, &p, "Дизассемблер вокруг PC", |ui| {
-        if s.disasm.is_empty() {
+        if let Some((img, pc)) = sh
+            .st
+            .image
+            .as_ref()
+            .filter(|_| super::image::matched(sh) && s.state == "halted")
+            .zip(s.core_regs.iter().find(|r| r.0 == "pc").map(|r| r.1))
+            .filter(|(img, pc)| img.lines.contains_key(pc))
+        {
+            for (a, (asm, _)) in img.lines.range(pc.saturating_sub(12)..).take(18) {
+                ui.colored_label(if *a == pc { p.warn } else { p.fg }, format!("0x{a:08X}  {asm}"));
+            }
+        } else if s.disasm.is_empty() {
             hint(ui, &p, "Нажмите «Пауза F6», чтобы получить дизассемблер вокруг текущего PC.");
         } else {
             for line in &s.disasm {

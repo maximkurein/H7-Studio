@@ -1074,7 +1074,7 @@ dependencies = [
 
 [[package]]
 name = "h7-studio"
-version = "1.2.0"
+version = "1.6.0"
 dependencies = [
  "bytes",
  "cc",
@@ -1082,6 +1082,7 @@ dependencies = [
  "dirs",
  "eframe",
  "embed-resource",
+ "object",
  "prost",
  "serde",
  "serde_json",
@@ -2053,6 +2054,15 @@ dependencies = [
  "objc2 0.5.3",
  "objc2-core-location",
  "objc2-foundation 0.2.2",
+]
+
+[[package]]
+name = "object"
+version = "0.36.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62948e14d923ea95ea2c7c86c71013138b66525b86bdc08d2dcc262bdb497b87"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
