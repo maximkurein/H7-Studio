@@ -1,3 +1,4 @@
+pub mod assistant;
 pub mod board;
 pub mod buses;
 pub mod checks;

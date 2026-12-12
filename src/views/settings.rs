@@ -108,15 +108,22 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         }
     });
     ui.add_space(8.0);
-    card(ui, &p, "Код прошивки и редактор Zed", |ui| {
+    card(ui, &p, "Код прошивки и редактор", |ui| {
         egui::Grid::new("s3").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
             ui.label("Папка прошивки");
             ui.add(
                 egui::TextEdit::singleline(&mut d.fw_dir).desired_width(520.0).hint_text("Авто — самая свежая версия"),
             );
             ui.end_row();
-            ui.label("Редактор Zed (пусто = автопоиск)");
-            ui.add(egui::TextEdit::singleline(&mut d.zed_exe).desired_width(520.0).hint_text("zed / путь к zed.exe"));
+            ui.label("Редактор");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut d.use_cursor, false, "Zed");
+                ui.selectable_value(&mut d.use_cursor, true, "Cursor");
+            });
+            ui.end_row();
+            ui.label("Команда редактора");
+            let exe = if d.use_cursor { &mut d.cursor_exe } else { &mut d.zed_exe };
+            ui.add(egui::TextEdit::singleline(exe).desired_width(520.0).hint_text("Пусто — автопоиск, либо путь к CLI"));
             ui.end_row();
         });
         let auto = d.fw_dir.trim().is_empty();

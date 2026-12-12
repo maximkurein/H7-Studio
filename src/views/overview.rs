@@ -563,8 +563,8 @@ fn studio_panel(ui: &mut egui::Ui, sh: &Shared) {
                     {
                         sh.job(Job::VRebuild(root.clone(), sh.cfg.vboard_pg14));
                     }
-                    if ui.button("Zed").clicked() {
-                        sh.act(Act::OpenDirZed(root.clone()));
+                    if ui.button("Редактор").clicked() {
+                        sh.act(Act::OpenDirEditor(root.clone()));
                     }
                 }
             });

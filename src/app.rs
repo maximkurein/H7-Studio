@@ -52,9 +52,9 @@ pub const NAV: &[(View, &str, &str, &str)] = &[
     (View::Memory, "▤", "Память и векторы", "Flash/RAM/D2 ETH DMA/MPU и таблица NVIC"),
     (View::Rtos, "⟳", "FreeRTOS", "задачи, стеки, куча, сторож, поток данных"),
     (View::Proto, "§", "Протокол (proto)", "справочник device_control.proto, wire-теги и лимиты nanopb"),
-    (View::Code, "⌘", "Код (Zed)", "исходники app/, запуск Zed и горячая пересборка"),
+    (View::Code, "⌘", "Код и сборка", "исходники app/, запуск редактора и горячая пересборка"),
     (View::Log, "☰", "Лог платы", "текстовый лог прошивки USART3"),
-    (View::Settings, "⚒", "Настройки", "адреса, порты, OpenOCD, Zed, прошивка"),
+    (View::Settings, "⚒", "Настройки", "адреса, порты, OpenOCD, редактор, прошивка"),
 ];
 
 /// Рабочие экраны — всегда на виду; остальное — в свёрнутом разделе «Инженерам».
@@ -66,12 +66,13 @@ pub enum Act {
     SaveCfg(Box<Config>),
     RefreshPorts,
     Theme(bool),
-    /// Открыть файл прошивки внутри экрана «Код (Zed)» (относительный путь + якорь/номер строки).
+    Assistant,
+    /// Открыть файл прошивки внутри экрана «Код и сборка» (относительный путь + якорь/номер строки).
     OpenCode(String, Option<String>),
-    /// Открыть файл прошивки сразу в редакторе Zed на нужной строке.
-    OpenZed(String, Option<String>),
-    /// Открыть папку прошивки в Zed.
-    OpenDirZed(PathBuf),
+    /// Открыть файл прошивки сразу в редакторе на нужной строке.
+    OpenEditor(String, Option<String>),
+    /// Открыть папку прошивки в редакторе.
+    OpenDirEditor(PathBuf),
     /// Открыть справочник `.proto` (опционально выбрав конкретное сообщение).
     OpenProto(Option<String>),
     /// Снять / поставить предохранитель записи для текущей платы.
@@ -136,6 +137,7 @@ pub struct ViewState {
     pub memory: views::memory::St,
     pub rtos: views::rtos::St,
     pub code: views::code::St,
+    pub assistant: views::assistant::Panel,
     pub devices: views::devices::St,
     pub tune: views::tune::St,
     pub exchange: views::exchange::St,
@@ -164,7 +166,7 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext) -> App {
-        let cfg = Config::load();
+        let cfg = if std::env::var_os("APP_SHOTS").is_some() { Config::default() } else { Config::load() };
         theme::install_fonts(&cc.egui_ctx);
         let pal = Pal::get(cfg.dark);
         theme::apply(&cc.egui_ctx, &pal);
@@ -303,6 +305,14 @@ impl App {
                 self.toast(Tone::Ok, "Настройки сохранены".into());
             }
             Act::RefreshPorts => self.sh.ports = serial::list_ports(),
+            Act::Assistant => {
+                let code = match self.sh.view {
+                    View::Code => self.vs.code.snippet(),
+                    View::Swd => self.vs.swd.snippet(),
+                    _ => String::new(),
+                };
+                self.vs.assistant.show_snapshot(&self.sh, code);
+            }
             Act::Theme(dark) => {
                 self.sh.cfg.dark = dark;
                 self.sh.cfg.save();
@@ -314,12 +324,12 @@ impl App {
                 self.vs.code.open_rel(fw.as_deref(), &rel, anchor.as_deref());
                 self.sh.view = View::Code;
             }
-            Act::OpenZed(rel, anchor) => {
+            Act::OpenEditor(rel, anchor) => {
                 if let Some(root) = editor::resolve_fw_dir(&self.sh.cfg) {
                     let full = root.join(&rel);
                     let line =
                         anchor.as_deref().and_then(|a| a.parse::<usize>().ok().or_else(|| editor::find_line(&full, a)));
-                    match editor::open_in_zed(&full, line, &self.sh.cfg.zed_exe) {
+                    match editor::open_editor(&full, line, &self.sh.cfg) {
                         Ok(msg) => self.toast(Tone::Ok, msg),
                         Err(err) => self.toast(Tone::Err, err),
                     }
@@ -327,7 +337,7 @@ impl App {
                     self.toast(Tone::Warn, "Папка прошивки не найдена — укажите её в Настройках".into());
                 }
             }
-            Act::OpenDirZed(dir) => match editor::open_dir_in_zed(&dir, &self.sh.cfg.zed_exe) {
+            Act::OpenDirEditor(dir) => match editor::open_editor(&dir, None, &self.sh.cfg) {
                 Ok(msg) => self.toast(Tone::Ok, msg),
                 Err(err) => self.toast(Tone::Err, err),
             },
@@ -450,6 +460,7 @@ impl App {
                         sh.act(Act::Go(View::Swd));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("ИИ-помощник").clicked() { sh.act(Act::Assistant); }
                         let dark = sh.cfg.dark;
                         if ui.button(if dark { "☀ Светлая" } else { "☾ Тёмная" }).clicked() {
                             sh.act(Act::Theme(!dark));
@@ -566,6 +577,12 @@ impl eframe::App for App {
             self.bridge_writes = Some(w);
             self.worker.send(Job::BridgeWrites(w));
         }
+        self.vs.code.tick(ctx, &self.sh);
+        self.vs.assistant.window(ctx, &self.sh, || match self.sh.view {
+            View::Code => self.vs.code.snippet(),
+            View::Swd => self.vs.swd.snippet(),
+            _ => String::new(),
+        });
         self.top_bar(ctx);
         self.sidebar(ctx);
         let p = self.sh.pal;
@@ -612,6 +629,8 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, #[cfg(not(windows))] _gl: Option<&eframe::glow::Context>) {
-        self.sh.cfg.save();
+        if self.shots.is_none() {
+            self.sh.cfg.save();
+        }
     }
 }

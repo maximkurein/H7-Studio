@@ -68,16 +68,27 @@ pub struct St {
     /// Прошлый снимок регистров ядра для подсветки изменившихся значений.
     seen_regs: Vec<(String, u32)>,
     prev_regs: Vec<(String, u32)>,
-    /// Последний открытый в Zed PC (чтобы не дёргать Zed на каждом кадре).
+    /// Последний открытый в редакторе PC (чтобы не дёргать редактор на каждом кадре).
     last_zed_pc: Option<u32>,
+    source_stamp: Option<u64>,
+    last_scan: Option<std::time::Instant>,
 }
 
 impl St {
+    pub fn snippet(&self) -> String {
+        self.active_tab.and_then(|n| self.tabs.get(n)).map(|t| super::assistant::snippet(&t.rel, &t.lines, t.highlight)).unwrap_or_default()
+    }
+
     fn ensure_scanned(&mut self, root: &Path) {
-        if self.root.as_deref() == Some(root) {
+        if self.root.as_deref() == Some(root) && self.last_scan.is_some_and(|t| t.elapsed().as_millis() < 750) {
             return;
         }
-        self.rescan(root);
+        self.last_scan = Some(std::time::Instant::now());
+        let stamp = editor::latest_app_mtime(root);
+        if self.root.as_deref() != Some(root) || self.source_stamp != stamp {
+            self.source_stamp = stamp;
+            self.rescan(root);
+        }
     }
 
     fn rescan(&mut self, root: &Path) {
@@ -230,13 +241,13 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             }
             st.seen_regs.clone_from(&s.core_regs);
         }
-        // Автооткрытие в Zed при остановке (если включён чекбокс)
+        // Автооткрытие в редакторе при остановке (если включён чекбокс)
         if sh.cfg.zed_follow && halted {
             let pc = s.core_regs.iter().find(|r| r.0 == "pc").map(|r| r.1);
             if pc.is_some() && pc != st.last_zed_pc {
                 st.last_zed_pc = pc;
                 if let Some(tab) = st.active_tab.and_then(|i| st.tabs.get(i)) {
-                    sh.act(Act::OpenZed(tab.rel.clone(), tab.highlight.map(|n| n.to_string())));
+                    sh.act(Act::OpenEditor(tab.rel.clone(), tab.highlight.map(|n| n.to_string())));
                 }
             }
         }
@@ -403,8 +414,8 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         ui.add_space(4.0);
         let mut zed_follow = sh.cfg.zed_follow;
         if ui
-            .checkbox(&mut zed_follow, "Открывать Zed при остановке")
-            .on_hover_text("При остановке ядра открывать активный файл и строку в редакторе Zed")
+            .checkbox(&mut zed_follow, "Открывать редактор при остановке")
+            .on_hover_text("При остановке ядра открывать активный файл и строку в редакторе")
             .changed()
         {
             let mut c = sh.cfg.clone();
@@ -465,8 +476,8 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             if ui.add_enabled(swd_connected, egui::Button::new("CFSR/HFSR сейчас")).clicked() {
                 sh.job(Job::SwdReadFaults);
             }
-            if ui.button("Открыть fault_record.c в Zed").clicked() {
-                sh.act(Act::OpenZed("app/diag/fault_record.c".into(), Some("ugctl_fault_record".into())));
+            if ui.button("Открыть fault_record.c в редакторе").clicked() {
+                sh.act(Act::OpenEditor("app/diag/fault_record.c".into(), Some("ugctl_fault_record".into())));
             }
             if let Some(s) = &sh.st.swd {
                 if let Some((cfsr, hfsr, mmfar, bfar)) = s.faults {
@@ -619,7 +630,7 @@ fn sources_pane(ui: &mut egui::Ui, sh: &Shared, st: &mut St, fw_dir: Option<&Pat
             });
         });
 
-        // Правая панель: вкладки файлов + просмотр кода + «Открыть в Zed»
+        // Правая панель: вкладки файлов + просмотр кода + «Открыть в редакторе»
         ui.vertical(|ui| {
             card(ui, &p, "", |ui| {
                 let mut close_idx: Option<usize> = None;
@@ -653,8 +664,8 @@ fn sources_pane(ui: &mut egui::Ui, sh: &Shared, st: &mut St, fw_dir: Option<&Pat
                             });
                     }
                     if let Some(tab) = st.active_tab.and_then(|i| st.tabs.get(i)) {
-                        if ui.small_button("Открыть в Zed").clicked() {
-                            sh.act(Act::OpenZed(tab.rel.clone(), tab.highlight.map(|n| n.to_string())));
+                        if ui.small_button("Открыть в редакторе").clicked() {
+                            sh.act(Act::OpenEditor(tab.rel.clone(), tab.highlight.map(|n| n.to_string())));
                         }
                     }
                 });
@@ -707,7 +718,7 @@ fn sources_pane(ui: &mut egui::Ui, sh: &Shared, st: &mut St, fw_dir: Option<&Pat
                                             tab.highlight = Some(ln);
                                         }
                                         if lresp.double_clicked() {
-                                            sh.act(Act::OpenZed(rel_copy.clone(), Some(ln.to_string())));
+                                            sh.act(Act::OpenEditor(rel_copy.clone(), Some(ln.to_string())));
                                         }
                                     })
                                     .response;

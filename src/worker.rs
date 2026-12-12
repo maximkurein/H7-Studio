@@ -196,6 +196,7 @@ pub struct State {
     pub vboard: Option<(u16, Pg14)>,
     pub vsnap: Option<Snapshot>,
     pub vboard_gen: u32,
+    pub builds: VecDeque<BuildRun>,
     pub vboard_built_mtime: u64,
     pub vboard_last_build: Option<String>,
     pub vboard_build_err: Option<String>,
@@ -249,7 +250,29 @@ pub struct State {
     pub compare_n: (u32, u32),
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct BuildRun {
+    pub time: String,
+    pub root: std::path::PathBuf,
+    pub role: String,
+    pub result: String,
+    pub ok: bool,
+    pub checks: Option<(usize, usize)>,
+}
+
+fn history_path() -> Option<std::path::PathBuf> {
+    if cfg!(test) || std::env::var_os("APP_SHOTS").is_some() {
+        return None;
+    }
+    dirs::config_dir().map(|d| d.join("h7-studio/builds.json"))
+}
+
 impl State {
+    pub fn virtual_connected(&self) -> bool {
+        self.link_virtual
+            && self.vboard.is_some_and(|(port, _)| self.link.as_deref() == Some(&format!("127.0.0.1:{port}")))
+    }
+
     /// Роль, которую сообщила плата (`board_role` в GetBlockStatus).
     pub fn board_role(&self) -> Option<Role> {
         self.status.as_ref().and_then(|s| s.parameters.get("board_role")).and_then(|r| Role::from_key(r))
@@ -274,6 +297,7 @@ pub enum Job {
     VReset(Pg14),
     /// Горячая пересборка `app/` в DLL и подмена виртуальной платы без перезапуска студии.
     VRebuild(std::path::PathBuf, Pg14),
+    VTest(std::path::PathBuf),
     VTemp(f32),
     VStopSignal,
     Status,
@@ -351,7 +375,11 @@ pub struct Worker {
 impl Worker {
     pub fn spawn(ctx: egui::Context, timeout_ms: u64, poll_ms: u64) -> Worker {
         let (tx, rx) = channel();
-        let st = Arc::new(Mutex::new(State::default()));
+        let builds = history_path()
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|data| serde_json::from_slice(&data).ok())
+            .unwrap_or_default();
+        let st = Arc::new(Mutex::new(State { builds, rev: 1, ..State::default() }));
         let st2 = st.clone();
         let me = tx.clone();
         std::thread::Builder::new()
@@ -479,7 +507,12 @@ impl Io {
         self.edit(|st| st.busy = s);
     }
 
-    fn reload_virtual(&mut self, path: &std::path::Path, pg14: Pg14) -> bool {
+    fn virtual_connected(&self) -> bool {
+        let st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        self.client.is_some() && st.virtual_connected() && self.vb.as_ref().is_some_and(|v| Some(v.addr()) == st.link)
+    }
+
+    fn reload_virtual(&mut self, path: &std::path::Path, pg14: Pg14, test: bool) -> bool {
         self.busy(Some("пересборка виртуальной платы…"));
         let result = vboard::rebuild_live(path, pg14);
         match &result {
@@ -504,6 +537,45 @@ impl Io {
                 let short = err.lines().take(2).collect::<Vec<_>>().join(" · ");
                 self.edit(|st| st.vboard_build_err = Some(err.clone()));
                 self.toast(Tone::Err, format!("Ошибка пересборки: {short}"));
+            }
+        }
+        let checks = if test && result.is_ok() && self.virtual_connected() {
+            self.checks();
+            let counts = {
+                let st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+                let passed = st.checks.iter().filter(|c| c.ok == Some(true)).count();
+                let total = st.checks.iter().filter(|c| c.ok.is_some()).count();
+                (passed, total)
+            };
+            if self.virtual_connected() {
+                self.status(true);
+                self.devices();
+            }
+            Some(counts)
+        } else {
+            None
+        };
+        let run = BuildRun {
+            root: path.to_owned(),
+            role: pg14.label().into(),
+            time: chrono::Local::now().format("%d.%m %H:%M:%S").to_string(),
+            result: match &result {
+                Ok(info) => format!("#{} · {} мс", info.gen, info.elapsed_ms),
+                Err(err) => err.lines().next().unwrap_or("Ошибка сборки").chars().take(180).collect(),
+            },
+            ok: result.is_ok() && (!test || checks.is_some_and(|(passed, total)| total > 0 && passed == total)),
+            checks,
+        };
+        self.edit(|st| {
+            st.builds.push_front(run);
+            st.builds.truncate(40);
+        });
+        if let Some(file) = history_path() {
+            let bytes = serde_json::to_vec(&self.st.lock().unwrap_or_else(|e| e.into_inner()).builds);
+            if let (Ok(data), Some(dir)) = (bytes, file.parent()) {
+                if let Err(e) = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&file, data)) {
+                    self.toast(Tone::Warn, format!("История сборок: {e}"));
+                }
             }
         }
         self.busy(None);
@@ -591,7 +663,7 @@ impl Io {
                 if let Some(path) = crate::core::editor::select_fw_dir(&fw_dir) {
                     let mtime = crate::core::editor::latest_app_mtime(&path).unwrap_or(0);
                     if self.vboard_source.as_ref().is_none_or(|(loaded, stamp)| *loaded != path || *stamp != mtime)
-                        && !self.reload_virtual(&path, active_pg14)
+                        && !self.reload_virtual(&path, active_pg14, false)
                         && (manual || self.vboard_source.is_none())
                     {
                         return;
@@ -664,9 +736,19 @@ impl Io {
                 self.devices();
                 self.toast(Tone::Info, format!("Виртуальная плата перезапущена: {}", pg14.label()));
             }
+            Job::VTest(path) => {
+                if !self.virtual_connected() {
+                    self.toast(Tone::Warn, "Для автопроверки подключите виртуальную плату");
+                    return;
+                }
+                if let Some(pg14) = self.vb.as_ref().map(|v| v.pg14) {
+                    self.reload_virtual(&path, pg14, true);
+                }
+            }
             Job::VRebuild(fw_dir, pg14) => {
                 let active_pg14 = self.vb.as_ref().map(|v| v.pg14).unwrap_or(pg14);
-                if self.reload_virtual(&fw_dir, active_pg14) && self.client.is_some() {
+                if self.reload_virtual(&fw_dir, active_pg14, false) && self.client.is_some() && self.virtual_connected()
+                {
                     self.status(true);
                     self.devices();
                 }
@@ -1887,6 +1969,7 @@ impl Io {
         };
         add(&mut out, "6", "TCP-соединение", addr.clone(), Some(true));
         let Some(ex) = self.rpc(frame::TAG_GET_BLOCK_STATUS, &[], "проверка: GetBlockStatus") else {
+            add(&mut out, "6", "GetBlockStatus", "нет ответа".into(), Some(false));
             return self.finish_checks(out);
         };
         let st = match client::decode_status(&ex) {
@@ -2447,6 +2530,49 @@ mod tests {
             assert!(t0.elapsed().as_secs_f64() < secs, "не дождались: {what}");
             std::thread::sleep(Duration::from_millis(30));
         }
+    }
+
+    #[test]
+    fn auto_checks_only_on_owned_virtual_link() {
+        let mut st =
+            State { link: Some("127.0.0.1:1234".into()), vboard: Some((1234, Pg14::Low)), ..Default::default() };
+        assert!(!st.virtual_connected());
+        st.link_virtual = true;
+        assert!(st.virtual_connected());
+        st.link = Some("192.168.1.1:1234".into());
+        assert!(!st.virtual_connected());
+        st.link = None;
+        assert!(!st.virtual_connected());
+    }
+
+    #[test]
+    fn rebuild_and_check_virtual_board() {
+        let Some(dir) = vboard::fw_dir() else { return };
+        let _guard = vboard::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let w = Worker::spawn(egui::Context::default(), 1200, 0);
+        w.send(Job::ConnectVirtual { port: 51948, pg14: Pg14::Low, fw_dir: dir.into() });
+        wait(&w, 15.0, "виртуальная плата", |s| s.virtual_connected() && s.busy.is_none());
+        w.send(Job::VTest(dir.into()));
+        let st = wait(&w, 45.0, "проверки", |s| {
+            s.builds.front().is_some_and(|b| b.checks.is_some()) || s.vboard_build_err.is_some()
+        });
+        assert!(st.builds[0].ok, "{:?} {:?} {:?}", st.vboard_build_err, st.builds, st.checks);
+        assert!(st.virtual_connected());
+        let temp = std::env::temp_dir().join(format!("h7-bad-source-{}", std::process::id()));
+        std::fs::create_dir_all(temp.join("app")).unwrap();
+        std::fs::write(temp.join("app/app_main.c"), "#error broken_source_test").unwrap();
+        w.send(Job::VTest(temp.clone()));
+        let failed = wait(&w, 15.0, "ошибка сборки", |s| s.builds.front().is_some_and(|b| b.root == temp));
+        assert_eq!(failed.vboard_gen, st.vboard_gen);
+        assert!(failed.builds[0].checks.is_none() && !failed.builds[0].ok);
+        w.send(Job::Status);
+        wait(&w, 5.0, "ответ предыдущей сборки", |s| {
+            s.status_t > failed.status_t && s.status.is_some()
+        });
+        let _ = std::fs::remove_file(temp.join("app/app_main.c"));
+        let _ = std::fs::remove_dir(temp.join("app"));
+        let _ = std::fs::remove_dir(temp);
+        w.send(Job::VStop);
     }
 
     /// Плата «перезагружается» посреди работы: студия сама подключается снова,

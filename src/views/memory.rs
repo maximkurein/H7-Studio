@@ -1,6 +1,6 @@
 //! Экран «Память и векторы» (в стиле Pill Studio):
 //! 1) карта регионов Flash/RAM/D2 ETH DMA/MPU/.noinit + размеры модулей прошивки;
-//! 2) таблица векторов Cortex-M7 / STM32H743 NVIC с переходом к обработчикам в Zed.
+//! 2) таблица векторов Cortex-M7 / STM32H743 NVIC с переходом к обработчикам в редакторе.
 
 use crate::app::{Act, Shared};
 use crate::core::editor;
@@ -33,8 +33,8 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut st.tab, Tab::Map, "Карта памяти и секции");
             ui.selectable_value(&mut st.tab, Tab::Vectors, "Векторы прерываний (NVIC)");
-            if ui.button("Открыть fault_record.c в Zed").clicked() {
-                sh.act(Act::OpenZed("app/diag/fault_record.c".into(), Some("ugctl_fault_record".into())));
+            if ui.button("Открыть fault_record.c в редакторе").clicked() {
+                sh.act(Act::OpenEditor("app/diag/fault_record.c".into(), Some("ugctl_fault_record".into())));
             }
         });
         ui.add_space(6.0);
@@ -139,8 +139,8 @@ fn map_tab(ui: &mut egui::Ui, sh: &Shared) {
                     if ui.small_button("Код").clicked() {
                         sh.act(Act::OpenCode((*file).into(), Some((*anchor).into())));
                     }
-                    if ui.small_button("Zed").clicked() {
-                        sh.act(Act::OpenZed((*file).into(), Some((*anchor).into())));
+                    if ui.small_button("Редактор").clicked() {
+                        sh.act(Act::OpenEditor((*file).into(), Some((*anchor).into())));
                     }
                 });
                 ui.end_row();
@@ -199,8 +199,8 @@ fn vectors_tab(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                         if ui.small_button("Код").clicked() {
                             sh.act(Act::OpenCode(f.into(), Some(v.anchor.into())));
                         }
-                        if ui.small_button("Zed").clicked() {
-                            sh.act(Act::OpenZed(f.into(), Some(v.anchor.into())));
+                        if ui.small_button("Редактор").clicked() {
+                            sh.act(Act::OpenEditor(f.into(), Some(v.anchor.into())));
                         }
                     });
                 } else {

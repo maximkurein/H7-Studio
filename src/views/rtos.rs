@@ -1,5 +1,5 @@
 //! Панель FreeRTOS (в стиле Pill Studio): задачи прошивки БУ/БЗ, стеки, куча heap_4,
-//! живые метрики (LinkStats, IWDG, аптайм) и интерактивная схема потоков данных с переходом в Zed.
+//! живые метрики (LinkStats, IWDG, аптайм) и интерактивная схема потоков данных с переходом в редактор.
 
 use crate::app::{Act, Shared};
 use crate::canvas::Canvas;
@@ -26,11 +26,11 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         );
 
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Открыть main_template_freertos.c в Zed").clicked() {
-                sh.act(Act::OpenZed("tools/main_template_freertos.c".into(), Some("osThreadNew".into())));
+            if ui.button("Открыть main_template_freertos.c в редакторе").clicked() {
+                sh.act(Act::OpenEditor("tools/main_template_freertos.c".into(), Some("osThreadNew".into())));
             }
-            if ui.button("Открыть watchdog.c в Zed").clicked() {
-                sh.act(Act::OpenZed("app/diag/watchdog.c".into(), Some("ugctl_wdt_service".into())));
+            if ui.button("Открыть watchdog.c в редакторе").clicked() {
+                sh.act(Act::OpenEditor("app/diag/watchdog.c".into(), Some("ugctl_wdt_service".into())));
             }
             if sh.st.vboard.is_some() && ui.button("Подать СТОП (INT0 PD12)").clicked() {
                 sh.job(Job::VStopSignal);
@@ -78,15 +78,15 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                             if ui.small_button("Код").clicked() {
                                 sh.act(Act::OpenCode(t.file.into(), Some(t.anchor.into())));
                             }
-                            if ui.small_button("Zed").clicked() {
-                                sh.act(Act::OpenZed(t.file.into(), Some(t.anchor.into())));
+                            if ui.small_button("Редактор").clicked() {
+                                sh.act(Act::OpenEditor(t.file.into(), Some(t.anchor.into())));
                             }
                         });
                         ui.end_row();
                     }
                 });
                 ui.add_space(4.0);
-                hint(ui, &p, "Наведите на имя задачи — назначение. Нажмите «Код» или «Zed» для перехода к реализации.");
+                hint(ui, &p, "Наведите на имя задачи — назначение. Нажмите «Код» или «Редактор» для перехода к реализации.");
             });
 
             card(&mut cols[1], &p, "Куча FreeRTOS (heap_4, 128 КБ в AXI SRAM)", |ui| {
@@ -110,7 +110,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         });
 
         ui.add_space(8.0);
-        card(ui, &p, "Поток данных и задач прошивки (нажмите на блок — открыть в Zed)", |ui| {
+        card(ui, &p, "Поток данных и задач прошивки (нажмите на блок — открыть в редакторе)", |ui| {
             draw_flow(ui, sh, st);
         });
     });
@@ -247,11 +247,11 @@ fn draw_flow(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         cv.text(x + w / 2.0, y + 43.0, Align2::CENTER_CENTER, sub, 9.8, c);
         if cv
             .hit(ui, id, x, y, w, h)
-            .on_hover_text(format!("{file} ({anchor}) — нажмите, чтобы открыть в Zed"))
+            .on_hover_text(format!("{file} ({anchor}) — нажмите, чтобы открыть в редакторе"))
             .clicked()
         {
             st.selected_node = Some(id);
-            sh.act(Act::OpenZed(file.into(), Some(anchor.into())));
+            sh.act(Act::OpenEditor(file.into(), Some(anchor.into())));
         }
     }
 }

@@ -58,7 +58,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             ui,
             &p,
             "Плата NUCLEO-H743ZI2 · STM32H743ZIT6",
-            "Базовая плата отладки и плата контроллера БУ/БЗ (Э3). Нажмите на узел на плате или строку в таблице — подробности и переход в board_pins.h в Zed.",
+            "Базовая плата отладки и плата контроллера БУ/БЗ (Э3). Нажмите на узел на плате или строку в таблице — подробности и переход в board_pins.h в редакторе.",
         );
         ui.horizontal_wrapped(|ui| {
             ui.label("Подсветить:");
@@ -73,8 +73,8 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             ] {
                 ui.selectable_value(&mut st.filter, f, lbl);
             }
-            if ui.button("Открыть board_pins.h в Zed").clicked() {
-                sh.act(Act::OpenZed("app/board/board_pins.h".into(), Some("UGCTL_BLK_SEL".into())));
+            if ui.button("Открыть board_pins.h в редакторе").clicked() {
+                sh.act(Act::OpenEditor("app/board/board_pins.h".into(), Some("UGCTL_BLK_SEL".into())));
             }
         });
         ui.add_space(6.0);
@@ -112,8 +112,8 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                         if ui.button("Показать в «Код»").clicked() {
                             sh.act(Act::OpenCode("app/board/board_pins.h".into(), Some(idx.pin.split(' ').next().unwrap_or("PG14").into())));
                         }
-                        if ui.button("Открыть в Zed").clicked() {
-                            sh.act(Act::OpenZed("app/board/board_pins.h".into(), Some(idx.pin.split(' ').next().unwrap_or("PG14").into())));
+                        if ui.button("Открыть в редакторе").clicked() {
+                            sh.act(Act::OpenEditor("app/board/board_pins.h".into(), Some(idx.pin.split(' ').next().unwrap_or("PG14").into())));
                         }
                     });
                 } else {

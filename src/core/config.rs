@@ -26,6 +26,8 @@ pub struct Config {
     pub fw_dir: String,
     /// Путь к редактору Zed (пусто = автопоиск `zed` / `zed.exe`).
     pub zed_exe: String,
+    pub use_cursor: bool,
+    pub cursor_exe: String,
     /// Открывать файл в Zed автоматически при остановке в SWD-отладке.
     pub zed_follow: bool,
     /// Переподключаться к плате сама после обрыва (сброс, перепрошивка, кабель).
@@ -94,6 +96,8 @@ impl Default for Config {
             poll_ms: 1000,
             fw_dir: String::new(),
             zed_exe: String::new(),
+            use_cursor: false,
+            cursor_exe: String::new(),
             zed_follow: false,
             auto_reconnect: true,
             watch: vec![],

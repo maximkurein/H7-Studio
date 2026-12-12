@@ -1,5 +1,5 @@
-//! Экран «Код (Zed)»: встроенный просмотр исходников прошивки `STM32H743/app/`,
-//! быстрый переход в редактор Zed на нужную строку и полуавтоматическая горячая пересборка
+//! Экран «Код и сборка»: встроенный просмотр исходников прошивки `STM32H743/app/`,
+//! быстрый переход в редактор на нужную строку и горячая пересборка
 //! виртуальной платы без перезапуска H7 Studio.
 
 use crate::app::{Act, Shared};
@@ -21,9 +21,46 @@ pub struct St {
     highlight_line: Option<usize>,
     need_scroll: bool,
     disk_mtime: Option<u64>,
+    auto: bool,
+    poll: Option<std::time::Instant>,
+    pending: bool,
 }
 
 impl St {
+    pub fn snippet(&self) -> String {
+        super::assistant::snippet(self.selected.as_deref().unwrap_or_default(), &self.lines, self.highlight_line)
+    }
+
+    pub fn tick(&mut self, ctx: &egui::Context, sh: &Shared) {
+        if !self.auto {
+            return;
+        }
+        if !sh.st.virtual_connected() {
+            self.auto = false;
+            self.pending = false;
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(450));
+        if self.poll.is_some_and(|t| t.elapsed().as_millis() < 450) {
+            return;
+        }
+        self.poll = Some(std::time::Instant::now());
+        let Some(root) = editor::resolve_fw_dir(&sh.cfg).filter(|r| self.root.as_ref() == Some(r)) else {
+            self.auto = false;
+            self.pending = false;
+            return;
+        };
+        let stamp = editor::latest_app_mtime(&root);
+        if stamp != self.disk_mtime {
+            self.disk_mtime = stamp;
+            self.pending = stamp.is_some();
+            self.scan(&root);
+        } else if self.pending && sh.st.busy.is_none() {
+            self.pending = false;
+            sh.job(Job::VTest(root));
+        }
+    }
+
     /// Открыть относительный файл и подсветить строку по якорю (или номеру).
     pub fn open_rel(&mut self, fw_dir: Option<&Path>, rel: &str, anchor: Option<&str>) {
         self.selected = Some(rel.replace('\\', "/"));
@@ -108,8 +145,8 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     h1(
         ui,
         &p,
-        "Код прошивки и редактор Zed",
-        "Просмотр исходников STM32H743/app/, переход в Zed на нужную строку и горячая пересборка виртуальной платы без перезапуска H7 Studio.",
+        "Код прошивки и редактор",
+        "Двойной щелчок по строке открывает её в Cursor или Zed. Сборка обновляет только виртуальную плату.",
     );
 
     let Some(root) = fw else {
@@ -121,16 +158,26 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
 
     if st.root.as_deref() != Some(root.as_path()) {
         st.scan(&root);
+        st.disk_mtime = editor::latest_app_mtime(&root);
+        st.auto = false;
+        st.pending = false;
     }
-    st.disk_mtime = editor::latest_app_mtime(&root);
+    if !st.auto && st.poll.is_none_or(|t| t.elapsed().as_millis() >= 500) {
+        st.poll = Some(std::time::Instant::now());
+        let stamp = editor::latest_app_mtime(&root);
+        if stamp != st.disk_mtime {
+            st.disk_mtime = stamp;
+            st.scan(&root);
+        }
+    }
     let dirty = st.disk_mtime.is_some_and(|m| sh.st.vboard_built_mtime > 0 && m > sh.st.vboard_built_mtime);
 
-    // Панель действий: Zed + полуавтоматическая пересборка виртуальной платы
     card(ui, &p, "", |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(format!("Прошивка: {}", root.display())).monospace().small().color(p.fg2));
-            if ui.button("Открыть папку в Zed").clicked() {
-                sh.act(Act::OpenDirZed(root.clone()));
+            let folder = if sh.cfg.use_cursor { "Папка в Cursor" } else { "Папка в Zed" };
+            if ui.button(folder).clicked() {
+                sh.act(Act::OpenDirEditor(root.clone()));
             }
             if ui.button("⟳ Перечитать файл").clicked() {
                 if let Some(sel) = st.selected.clone() {
@@ -156,14 +203,57 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                 )
                 .clicked()
             {
+                st.pending = false;
                 sh.job(Job::VRebuild(root.clone(), sh.cfg.vboard_pg14));
             }
-            if let Some(msg) = &sh.st.vboard_last_build {
+            if let Some(msg) = sh.st.vboard_last_build.as_ref().filter(|_| sh.st.vboard_build_err.is_none()) {
                 badge(ui, &p, msg, p.ok);
-            } else if sh.st.vboard.is_some() {
+            } else if sh.st.vboard.is_some() && sh.st.vboard_gen == 0 {
                 badge(ui, &p, "встроенная сборка", p.muted);
             }
         });
+        ui.horizontal_wrapped(|ui| {
+            let connected = sh.st.virtual_connected();
+            if !connected && !sh.connected() && ui.add_enabled(sh.st.busy.is_none(), egui::Button::new("Подключить виртуальную плату")).clicked() {
+                sh.connect_virtual();
+            }
+            if ui.add_enabled(connected, egui::Checkbox::new(&mut st.auto, "При сохранении собрать и проверить"))
+                .on_hover_text("Следить за app/*.c и *.h на всех экранах. Сборка сбрасывает виртуальную плату, тест переподключает TCP.")
+                .on_disabled_hover_text("Нужна активная виртуальная плата")
+                .changed() {
+                st.pending = false;
+                st.disk_mtime = editor::latest_app_mtime(&root);
+            }
+            if ui.add_enabled(connected && sh.st.busy.is_none(), egui::Button::new("Собрать и проверить")).clicked() {
+                st.pending = false;
+                sh.job(Job::VTest(root.clone()));
+            }
+            if !sh.st.checks.is_empty() && ui.link("К проверкам").clicked() {
+                sh.act(Act::Go(crate::app::View::Checks));
+            }
+            if let Some(last) = sh.st.builds.front().filter(|b| b.root == root) {
+                if let Some((passed,total)) = last.checks {
+                    let text = format!("Проверки {passed}/{total}");
+                    ui.colored_label(if last.ok { p.ok } else { p.err }, text).on_hover_text(format!("Последняя сборка {}",last.time));
+                }
+            }
+        });
+        if !sh.st.builds.is_empty() {
+            ui.collapsing(format!("История сборок · {}", sh.st.builds.len()), |ui| {
+                egui::ScrollArea::vertical().id_salt("builds").max_height(155.0).show(ui, |ui| {
+                    for run in &sh.st.builds {
+                        let tests =
+                            run.checks.map(|(pass, total)| format!(" · проверки {pass}/{total}")).unwrap_or_default();
+                        let status = if run.ok { "✓" } else { "✕" };
+                        ui.colored_label(
+                            if run.ok { p.ok } else { p.err },
+                            format!("{status} {} · {} · {}{tests}", run.time, run.role, run.result),
+                        )
+                        .on_hover_text(run.root.display().to_string());
+                    }
+                });
+            });
+        }
         if let Some(err) = &sh.st.vboard_build_err {
             ui.add_space(6.0);
             egui::Frame::new()
@@ -186,7 +276,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
 
     ui.add_space(6.0);
 
-    // Основная зона: слева список файлов, справа исходник + кнопка «Открыть в Zed»
+    // Основная зона: слева список файлов, справа исходник + кнопка «Открыть в редакторе»
     let avail_h = ui.available_height().max(320.0);
     ui.horizontal_top(|ui| {
         ui.vertical(|ui| {
@@ -226,16 +316,16 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                         badge(ui, &p, &format!("строка {ln}"), p.clk);
                     }
                     if let Some(rel) = &st.selected {
-                        if primary(ui, &p, "Открыть в Zed").clicked() {
+                        if primary(ui, &p, "Открыть в редакторе").clicked() {
                             let anchor = st.highlight_line.map(|n| n.to_string());
-                            sh.act(Act::OpenZed(rel.clone(), anchor));
+                            sh.act(Act::OpenEditor(rel.clone(), anchor));
                         }
                         if ui.button("Обновить").clicked() {
                             let r = rel.clone();
                             st.load_file(&root, &r);
                         }
                     }
-                    hint(ui, &p, "Нажмите на строку кода — выбрать строку для перехода в Zed");
+                    hint(ui, &p, "Нажмите на строку кода — выбрать строку для перехода в редактор");
                 });
                 ui.separator();
 
@@ -276,7 +366,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                                 }
                                 if lresp.double_clicked() {
                                     if let Some(rel) = &st.selected {
-                                        sh.act(Act::OpenZed(rel.clone(), Some(ln.to_string())));
+                                        sh.act(Act::OpenEditor(rel.clone(), Some(ln.to_string())));
                                     }
                                 }
                             })

@@ -394,6 +394,9 @@ pub fn rebuild_live(fw_dir: &Path, pg14: Pg14) -> Result<ReloadInfo, String> {
     let built_mtime = crate::core::editor::latest_app_mtime(fw_dir).unwrap_or(0);
     let compiler = compile_shared_lib(&app_dir, &stage, &obj_dir, &sources, &out_lib)?;
 
+    if crate::core::editor::latest_app_mtime(fw_dir) != Some(built_mtime) {
+        return Err("Исходники изменились во время сборки. Повторите сборку.".into());
+    }
     let dyn_lib = DynLib::load(&out_lib)?;
     let new_api = Api::from_lib(dyn_lib)?;
 

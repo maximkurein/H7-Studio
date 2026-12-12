@@ -88,6 +88,40 @@ fn find_zed(custom: &str) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+pub fn open_editor(path: &Path, line: Option<usize>, cfg: &Config) -> Result<String, String> {
+    if !cfg.use_cursor {
+        return open_in_zed(path, line, &cfg.zed_exe);
+    }
+    if !path.exists() {
+        return Err(format!("Файл не найден: {}", path.display()));
+    }
+    let custom = cfg.cursor_exe.trim();
+    let exe = if custom.is_empty() {
+        let mut paths = vec![crate::core::config::find_tool("cursor")];
+        if cfg!(target_os = "macos") {
+            paths.push("/Applications/Cursor.app/Contents/Resources/app/bin/cursor".into());
+            if let Some(home) = dirs::home_dir() {
+                paths.push(home.join("Applications/Cursor.app/Contents/Resources/app/bin/cursor"));
+            }
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            paths.push(PathBuf::from(local).join("Programs/cursor/Cursor.exe"));
+        }
+        paths.into_iter().find(|p| p.is_file()).ok_or("Укажите команду Cursor в настройках")?
+    } else {
+        crate::core::config::find_tool(custom)
+    };
+    let mut cmd = Command::new(exe);
+    if let Some(n) = line.filter(|&n| n > 0) {
+        cmd.arg("-g").arg(format!("{}:{n}", path.display()));
+    } else {
+        cmd.arg(path);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("Cursor: {e}"))?;
+    std::thread::spawn(move || child.wait());
+    Ok(format!("Открыто в Cursor: {}", path.display()))
+}
+
 /// Открыть файл на указанной строке в Zed (без оболочки); без Zed — в системном редакторе.
 pub fn open_in_zed(path: &Path, line: Option<usize>, custom_zed: &str) -> Result<String, String> {
     if !path.exists() {
@@ -136,9 +170,4 @@ pub fn open_in_zed(path: &Path, line: Option<usize>, custom_zed: &str) -> Result
                 .map_err(|e| format!("Не удалось открыть файл: {e}"))
         }
     }
-}
-
-/// Открыть всю папку прошивки в Zed.
-pub fn open_dir_in_zed(dir: &Path, custom_zed: &str) -> Result<String, String> {
-    open_in_zed(dir, None, custom_zed)
 }

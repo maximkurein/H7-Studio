@@ -1,6 +1,6 @@
 //! Справочник протокола nanopb / Protobuf (`device_control.proto` + `device_control.options`).
 //! Показывает структуру сервиса, сообщений, перечислений, wire-теги, статические лимиты nanopb
-//! и подсвеченный исходник `.proto` с переходом в Zed.
+//! и подсвеченный исходник `.proto` с переходом в редактор.
 
 use crate::app::{Act, Shared};
 use crate::core::editor;
@@ -126,12 +126,12 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             st.doc = Some(ProtoDoc::load(fw_dir.as_deref()));
         }
         if fw_dir.is_some() {
-            if ui.button("Открыть .proto в Zed").clicked() {
+            if ui.button("Открыть .proto в редакторе").clicked() {
                 let anchor = st.focus_line.map(|n| n.to_string());
-                sh.act(Act::OpenZed(PROTO_REL.into(), anchor));
+                sh.act(Act::OpenEditor(PROTO_REL.into(), anchor));
             }
-            if ui.button("Открыть .options в Zed").clicked() {
-                sh.act(Act::OpenZed(OPTIONS_REL.into(), None));
+            if ui.button("Открыть .options в редакторе").clicked() {
+                sh.act(Act::OpenEditor(OPTIONS_REL.into(), None));
             }
         }
     });
@@ -304,8 +304,8 @@ fn show_service_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, s: &ServiceDef
             if ui.small_button("Исходник").clicked() {
                 st.jump_to_source(s.line);
             }
-            if ui.small_button("Открыть в Zed").clicked() {
-                sh.act(Act::OpenZed(PROTO_REL.into(), Some(s.line.to_string())));
+            if ui.small_button("Открыть в редакторе").clicked() {
+                sh.act(Act::OpenEditor(PROTO_REL.into(), Some(s.line.to_string())));
             }
         });
         if !s.comment.is_empty() {
@@ -366,8 +366,8 @@ fn show_message_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, doc: &ProtoDoc
             if ui.small_button("Показать в исходнике").clicked() {
                 st.jump_to_source(m.line);
             }
-            if ui.small_button("Открыть в Zed").clicked() {
-                sh.act(Act::OpenZed(PROTO_REL.into(), Some(m.line.to_string())));
+            if ui.small_button("Открыть в редакторе").clicked() {
+                sh.act(Act::OpenEditor(PROTO_REL.into(), Some(m.line.to_string())));
             }
         });
         if !m.comment.is_empty() {
@@ -467,8 +467,8 @@ fn show_enum_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, e: &EnumDef) {
             if ui.small_button("Показать в исходнике").clicked() {
                 st.jump_to_source(e.line);
             }
-            if ui.small_button("Открыть в Zed").clicked() {
-                sh.act(Act::OpenZed(PROTO_REL.into(), Some(e.line.to_string())));
+            if ui.small_button("Открыть в редакторе").clicked() {
+                sh.act(Act::OpenEditor(PROTO_REL.into(), Some(e.line.to_string())));
             }
         });
         if !e.comment.is_empty() {
@@ -546,8 +546,8 @@ fn show_options(ui: &mut egui::Ui, sh: &Shared, st: &mut St, doc: &ProtoDoc) {
             if ui.small_button("Копировать").clicked() {
                 ui.ctx().copy_text(doc.raw_options.clone());
             }
-            if ui.small_button("Открыть в Zed").clicked() {
-                sh.act(Act::OpenZed(OPTIONS_REL.into(), None));
+            if ui.small_button("Открыть в редакторе").clicked() {
+                sh.act(Act::OpenEditor(OPTIONS_REL.into(), None));
             }
         });
         ui.add_space(4.0);
@@ -587,8 +587,8 @@ fn show_source(ui: &mut egui::Ui, sh: &Shared, st: &mut St, doc: &ProtoDoc) {
             if ui.small_button("Копировать .proto").clicked() {
                 ui.ctx().copy_text(doc.raw_proto.clone());
             }
-            if ui.small_button("Открыть в Zed").clicked() {
-                sh.act(Act::OpenZed(PROTO_REL.into(), st.focus_line.map(|n| n.to_string())));
+            if ui.small_button("Открыть в редакторе").clicked() {
+                sh.act(Act::OpenEditor(PROTO_REL.into(), st.focus_line.map(|n| n.to_string())));
             }
         });
 
@@ -620,7 +620,7 @@ fn show_source(ui: &mut egui::Ui, sh: &Shared, st: &mut St, doc: &ProtoDoc) {
                                         .color(if is_focus { p.accent } else { p.muted });
                                     if ui
                                         .add(egui::Label::new(num_txt).sense(egui::Sense::click()))
-                                        .on_hover_text("Нажмите, чтобы отметить строку и открыть её в Zed")
+                                        .on_hover_text("Нажмите, чтобы отметить строку и открыть её в редакторе")
                                         .clicked()
                                     {
                                         st.focus_line = Some(ln);
@@ -715,8 +715,8 @@ fn show_framing(ui: &mut egui::Ui, sh: &Shared, _doc: &ProtoDoc) {
                     if ui.small_button("Код").clicked() {
                         sh.act(Act::OpenCode(rel.into(), None));
                     }
-                    if ui.small_button("Zed").clicked() {
-                        sh.act(Act::OpenZed(rel.into(), None));
+                    if ui.small_button("Редактор").clicked() {
+                        sh.act(Act::OpenEditor(rel.into(), None));
                     }
                 });
                 ui.end_row();

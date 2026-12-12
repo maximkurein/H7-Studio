@@ -165,8 +165,8 @@ fn blocks_tab(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                 if ui.button("Открыть в «Код»").clicked() {
                     sh.act(Act::OpenCode(file.into(), Some(b.code_anchor.into())));
                 }
-                if ui.button("Открыть в Zed").clicked() {
-                    sh.act(Act::OpenZed(file.into(), Some(b.code_anchor.into())));
+                if ui.button("Открыть в редакторе").clicked() {
+                    sh.act(Act::OpenEditor(file.into(), Some(b.code_anchor.into())));
                 }
             });
         }
@@ -264,8 +264,8 @@ fn pins_tab(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         if ui.button("Очистить").clicked() {
             st.pin_filter.clear();
         }
-        if ui.button("Открыть board_pins.h в Zed").clicked() {
-            sh.act(Act::OpenZed("app/board/board_pins.h".into(), None));
+        if ui.button("Открыть board_pins.h в редакторе").clicked() {
+            sh.act(Act::OpenEditor("app/board/board_pins.h".into(), None));
         }
     });
     ui.add_space(6.0);

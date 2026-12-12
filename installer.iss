@@ -1,5 +1,5 @@
 ﻿; H7 Studio — установщик Inno Setup 6. Собирает build_windows.ps1.
-; UTF-8 с BOM. Версия: ISCC /DAppVersion=1.1.2 /Orelease\v1.1.2 /Fимя
+; UTF-8 с BOM. Версия: ISCC /DAppVersion=1.2.0 /Orelease\v1.2.0 /Fимя
 
 #ifndef AppVersion
   #error AppVersion is required. Run build_windows.ps1.

@@ -1,5 +1,5 @@
 //! Обмен: журнал кадров nanopb-TCP в hex, подробный пошаговый разбор прохождения
-//! команды по коду прошивки с переходом в Zed и горячей пересборкой виртуальной платы.
+//! команды по коду прошивки с переходом в редактор и горячей пересборкой виртуальной платы.
 
 use crate::app::{Act, Shared, View};
 use crate::core::{editor, frame, trace};
@@ -16,7 +16,7 @@ pub struct St {
     /// 0 — все, 1 — UGCTL, 2 — студия, 3 — ошибки и расхождения.
     who: usize,
     hide_status: bool,
-    /// Чекбокс: показывать подробный разбор цепочки обработки выбранного кадра + ссылки в Zed.
+    /// Чекбокс: показывать подробный разбор цепочки обработки выбранного кадра + ссылки в редакторе.
     detailed_trace: bool,
 }
 
@@ -85,7 +85,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         ui.separator();
         ui.checkbox(&mut st.detailed_trace, "разбор по шагам").on_hover_text(
             "При клике на любую строку журнала показывает все 5 этапов обработки в прошивке \
-                 (TCP → Protobuf → Диспетчер → Обработчик и шина → Ответ + CRC-16) с кнопками перехода в Zed.",
+                 (TCP → Protobuf → Диспетчер → Обработчик и шина → Ответ + CRC-16) с кнопками перехода в редактор.",
         );
         ui.separator();
         ui.checkbox(&mut st.hide_status, "скрыть GetBlockStatus");
@@ -214,7 +214,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             hint(
                 ui,
                 &p,
-                "Нажмите на любую строку в журнале выше — ниже откроется пошаговая цепочка формирования ответа от сети до C-кода в Zed.",
+                "Нажмите на любую строку в журнале выше — ниже откроется пошаговая цепочка формирования ответа от сети до C-кода в редакторе.",
             );
         }
     }
@@ -298,11 +298,11 @@ fn show_trace_panel(ui: &mut egui::Ui, sh: &Shared, t: &crate::worker::Txn, fw_d
                                                 sh.act(Act::OpenCode(r.rel_path.clone(), Some(r.anchor.clone())));
                                             }
                                             if ui
-                                                .small_button("Zed")
-                                                .on_hover_text(format!("Открыть {loc} в редакторе Zed"))
+                                                .small_button("Редактор")
+                                                .on_hover_text(format!("Открыть {loc} в редакторе"))
                                                 .clicked()
                                             {
-                                                sh.act(Act::OpenZed(r.rel_path.clone(), Some(r.anchor.clone())));
+                                                sh.act(Act::OpenEditor(r.rel_path.clone(), Some(r.anchor.clone())));
                                             }
                                         });
                                     });
@@ -317,7 +317,7 @@ fn show_trace_panel(ui: &mut egui::Ui, sh: &Shared, t: &crate::worker::Txn, fw_d
             hint(
                     ui,
                     &p,
-                    "Цикл отладки: нажмите «Zed» на нужном шаге → поправьте C-код и сохраните (Ctrl+S) → нажмите «⟳ Пересобрать виртуальную плату» выше → повторите запрос в UGCTL.",
+                    "Цикл отладки: нажмите «Редактор» на нужном шаге → поправьте C-код и сохраните (Ctrl+S) → нажмите «⟳ Пересобрать виртуальную плату» выше → повторите запрос в UGCTL.",
                 );
         }
     });

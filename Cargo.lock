@@ -1074,7 +1074,7 @@ dependencies = [
 
 [[package]]
 name = "h7-studio"
-version = "1.1.2"
+version = "1.2.0"
 dependencies = [
  "bytes",
  "cc",
