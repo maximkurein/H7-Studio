@@ -495,7 +495,7 @@ pub fn rebuild_live_rust(fw_dir: &Path, kind: Kind, pg14: Pg14) -> Result<Reload
     let core_dir = fw_dir.join("rust/ugctl-core");
     if !core_dir.join("Cargo.toml").is_file() {
         return Err(format!(
-            "В {} нет rust/ugctl-core: виртуальная плата для Rust собирается из общего ядра прошивки (ветка exp/rust-studio)",
+            "В {} нет rust/ugctl-core: виртуальная плата для Rust собирается из общего ядра прошивки (ветка exp/rust)",
             fw_dir.display()
         ));
     }
@@ -818,7 +818,7 @@ fn serve(mut sock: TcpStream, peer: Option<SocketAddr>, stop: Arc<AtomicBool>) {
 }
 
 /// Rust-плата через cdylib: нужен `rust/ugctl-core` в папке прошивки (`H7_FW_DIR`,
-/// иначе `../H743ZI2-rust-studio` или `../H743ZI2`). Без него тест пропускается.
+/// иначе `../H743ZI2`). Без него тест пропускается.
 #[cfg(test)]
 mod rust_tests {
     use super::*;
@@ -827,7 +827,7 @@ mod rust_tests {
         std::env::var_os("H7_FW_DIR")
             .map(PathBuf::from)
             .into_iter()
-            .chain(["../H743ZI2-rust-studio".into(), "../H743ZI2".into()])
+            .chain(["../H743ZI2".into()])
             .find(|p| p.join("rust/ugctl-core/Cargo.toml").is_file() && p.join("rust/async/Cargo.toml").is_file())
     }
 
