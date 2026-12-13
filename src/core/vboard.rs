@@ -508,7 +508,8 @@ pub fn rebuild_live_rust(fw_dir: &Path, kind: Kind, pg14: Pg14) -> Result<Reload
     };
     let stage = std::env::temp_dir().join(format!("h7-studio-vboard-rust-{key:016x}"));
     std::fs::create_dir_all(stage.join("src")).map_err(|e| format!("mkdir {}: {e}", stage.display()))?;
-    let core_path = core_dir.canonicalize().unwrap_or(core_dir).to_string_lossy().replace('\\', "/");
+    let core_path_raw = core_dir.canonicalize().unwrap_or(core_dir).to_string_lossy().replace('\\', "/");
+    let core_path = core_path_raw.strip_prefix("//?/").unwrap_or(&core_path_raw);
     let manifest = format!(
         "[package]\nname = \"h7vboard_rust\"\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n\n\
          [lib]\npath = \"src/lib.rs\"\ncrate-type = [\"cdylib\"]\n\n\
