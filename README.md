@@ -71,6 +71,8 @@ ELF по умолчанию для Rust: `rust/<вариант>/target/thumbv7em
 (собирается `cargo build --release` в папке варианта). Что из этого проверено на плате, а что
 только на ПК, — в [ROADMAP](ROADMAP.md#170--rust-прошивка).
 
+Как работать с обоими языками по шагам: [C_AND_RUST.md](C_AND_RUST.md).
+
 ## Проверка и помощник 1.6
 
 [Физическая плата](HARDWARE_TEST.md) · [Скилл](.agents/skills/h7-studio/SKILL.md) · [Промпт для другого проекта](.agents/skills/h7-studio/PROMPT.md)
