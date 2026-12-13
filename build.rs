@@ -8,11 +8,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 #[path = "src/core/firmware.rs"]
+#[allow(dead_code)]
 mod firmware;
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(no_vboard)");
     println!("cargo:rerun-if-env-changed=H7_FW_DIR");
+    println!("cargo:rerun-if-env-changed=H7_FW_KIND");
+    // Вид прошивки по умолчанию для студии (настройка в config.json важнее). Встроенная
+    // виртуальная плата всегда собирается из C app/: Rust-плата грузится как cdylib.
+    let kind = env::var("H7_FW_KIND").ok().and_then(|k| firmware::Kind::parse(&k)).unwrap_or_default();
+    println!("cargo:rustc-env=H7_FW_KIND={}", kind.id());
     println!("cargo:rerun-if-changed=vboard");
     let fw = fw_dir();
     vboard(fw.as_deref());
@@ -42,10 +48,11 @@ fn embed_proto(fw: Option<&Path>) {
 
 fn fw_dir() -> Option<PathBuf> {
     if let Some(env_dir) = env::var_os("H7_FW_DIR").filter(|v| !v.is_empty()) {
-        return firmware::Source::open(PathBuf::from(env_dir)).map(|s| s.path);
+        return firmware::Source::open(PathBuf::from(env_dir)).filter(|s| s.has(firmware::Kind::C)).map(|s| s.path);
     }
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let sources = firmware::discover(vec![], [manifest]);
+    let mut sources = firmware::discover(vec![], [manifest]);
+    sources.retain(|s| s.has(firmware::Kind::C));
     for source in &sources {
         let header = source.path.join("app/common/version.h");
         if header.is_file() {

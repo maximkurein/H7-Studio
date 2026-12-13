@@ -179,6 +179,7 @@ impl App {
         worker.send(Job::WatchSet(cfg.watch.clone()));
         worker.send(Job::NodeCfg(cfg.node_addr.clone(), cfg.node_token.clone()));
         worker.send(Job::Compare(cfg.compare_virtual));
+        worker.send(Job::FwKind(cfg.kind()));
         worker.send(Job::BridgeAccess(cfg.bridge_access()));
         if cfg.bridge_on {
             worker.send(Job::Bridge(Some(cfg.bridge_spec())));
@@ -187,7 +188,13 @@ impl App {
         if cfg.record_session && shots.is_none() {
             worker.send(Job::Record(true));
         }
-        if shots.is_some() && vboard::AVAILABLE {
+        if shots.is_some() && cfg.kind().is_rust() {
+            // Rust-прошивка: обмена нет, показываем плату, лог и команды VCP.
+            worker.send(Job::ConnectVirtual { port: cfg.vboard_port, pg14: cfg.vboard_pg14, fw_dir: cfg.fw_dir.clone() });
+            for c in ["v", "r", "s"] {
+                worker.send(Job::LogSend(c.into()));
+            }
+        } else if shots.is_some() && vboard::AVAILABLE {
             worker.send(Job::ConnectVirtual {
                 port: cfg.vboard_port,
                 pg14: cfg.vboard_pg14,
@@ -276,8 +283,11 @@ impl App {
             Act::Job(j) => self.worker.send(*j),
             Act::Go(v) => self.sh.view = v,
             Act::SaveCfg(c) => {
-                if c.fw_dir != self.sh.cfg.fw_dir {
+                if c.fw_dir != self.sh.cfg.fw_dir || c.kind() != self.sh.cfg.kind() {
                     self.worker.send(Job::Image(None));
+                }
+                if c.kind() != self.sh.cfg.kind() {
+                    self.worker.send(Job::FwKind(c.kind()));
                 }
                 if c.poll_ms != self.sh.cfg.poll_ms {
                     self.worker.send(Job::PollMs(c.poll_ms));

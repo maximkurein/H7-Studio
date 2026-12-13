@@ -759,3 +759,74 @@ pub const RTOS_TASKS: &[RtosTaskDef] = &[
         anchor: "osThreadNew",
     },
 ];
+
+/// Тик `embassy-time` в прототипе `rust/async` (фича `tick-hz-32_768`): ~30.5 мкс.
+pub const EMBASSY_TICK_HZ: u32 = 32_768;
+
+/// Задача исполнителя Embassy в `rust/async` (справочно; измерения — из `g_h7_diag`).
+#[derive(Clone, Copy)]
+pub struct EmbassyTaskDef {
+    pub name: &'static str,
+    pub wake: &'static str,
+    pub role: &'static str,
+    pub anchor: &'static str,
+}
+
+pub const EMBASSY_FILE: &str = "rust/async/src/main.rs";
+
+/// Порядок как в `spawn` (`rust/async/src/main.rs`). Все задачи — в одном `executor-thread`,
+/// на одном стеке MSP, без кучи.
+pub const EMBASSY_TASKS: &[EmbassyTaskDef] = &[
+    EmbassyTaskDef {
+        name: "log_tx",
+        wake: "строка в канале LOG",
+        role: "Единственный владелец USART3 TX. Остальные задачи кладут строки в Channel<_, Line, 16> (embassy-sync) без ожидания: при переполнении строка теряется, как в C-логе.",
+        anchor: "async fn log_tx",
+    },
+    EmbassyTaskDef {
+        name: "heartbeat",
+        wake: "Ticker 500 мс",
+        role: "Мигает PB0 (зелёный) 1 Гц.",
+        anchor: "async fn heartbeat",
+    },
+    EmbassyTaskDef {
+        name: "role_indicator",
+        wake: "Ticker 500 мс (только БЗ)",
+        role: "PE1: БУ — горит, БЗ — мигает, UNDEFINED — погашен. Для БУ и UNDEFINED задача сразу завершается.",
+        anchor: "async fn role_indicator",
+    },
+    EmbassyTaskDef {
+        name: "stop_watch",
+        wake: "фронт EXTI12 (PD12)",
+        role: "СТОП: wait_for_any_edge().await вместо флага из ISR; пробуждения считаются в irq[0].",
+        anchor: "async fn stop_watch",
+    },
+    EmbassyTaskDef {
+        name: "step_10ms",
+        wake: "Timer::at, период 10 мс",
+        role: "Аналог app_step_10ms. Меряет опоздание тика (MAX_LATE_US → g_h7_diag.net_us) и раз в секунду публикует задачи в g_h7_diag.",
+        anchor: "async fn step_10ms",
+    },
+    EmbassyTaskDef {
+        name: "console",
+        wake: "байты USART3 RX",
+        role: "Команды v / r / s по VCP, ответ строкой лога (ugctl_core::reply).",
+        anchor: "async fn console",
+    },
+    EmbassyTaskDef {
+        name: "watchdog",
+        wake: "Ticker 250 мс",
+        role: "Кормит IWDG1 (1 с). Ловит зависание исполнителя, но не задачу, которая вечно ждёт.",
+        anchor: "async fn watchdog",
+    },
+];
+
+/// Что на Embassy измеряется честно, а чего нет (для экрана «Исполнение»).
+pub const EMBASSY_NOTES: &[(&str, &str)] = &[
+    ("Состояние задачи", "есть: хуки трассировки embassy-executor (выполняется / готова в очереди / ждёт события)"),
+    ("Доля CPU задачи", "есть: такты DWT между task_exec_begin и task_exec_end за окно 1 с"),
+    ("Опоздание шага 10 мс", "есть: net_us при mode = 3, максимум с запуска"),
+    ("Стек", "общий MSP для всех задач: только msp_min, стека у задачи нет"),
+    ("Куча", "нет: задачи и буферы статические (StaticCell, heapless)"),
+    ("Очереди и мьютексы", "нет FreeRTOS: каналы и мьютексы embassy-sync; в g_h7_diag не публикуются"),
+];

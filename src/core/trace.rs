@@ -3,6 +3,7 @@
 //! драйвера нижней шины и формирования ответа с CRC-16.
 
 use crate::core::editor;
+use crate::core::firmware::Kind;
 use crate::core::frame;
 use crate::core::pb;
 use crate::worker::Txn;
@@ -36,6 +37,48 @@ pub struct TraceStep {
     pub summary: String,
     pub details: Vec<(String, String)>,
     pub refs: Vec<CodeRef>,
+}
+
+/// Этапы обработки кадра и где они в коде каждого вида прошивки: `(этап, C, Rust)`.
+/// `None` у Rust — этапа в Rust-прошивке ещё нет (обмен nanopb-TCP не реализован).
+/// Файл и якорь (подстрока строки) в исходниках прошивки.
+pub type Anchor = (&'static str, &'static str);
+
+pub const STAGES: &[(&str, Anchor, Option<Anchor>)] = &[
+    ("Приём TCP-кадра [len LE 4][tag][pb]", ("app/net/tcp_server.c", "ugctl_tcp_process_frame"), None),
+    ("Разбор protobuf (nanopb / pb_wire)", ("app/proto/pb_wire.c", "pb_"), None),
+    ("Диспетчер блока и команды", ("app/dispatch/dispatch.c", "static bool accepts_block_type("), None),
+    ("Роль по PG14 (кому отвечать)", ("app/board/board_role.c", "board_role_detect"), Some(("rust/ugctl-core/src/lib.rs", "pub fn from_high_count"))),
+    ("Шаг 10 мс", ("app/app_main.c", "app_step_10ms("), Some(("rust/ugctl-core/src/lib.rs", "pub fn step_10ms"))),
+    ("Строка лога", ("app/diag/uart_log.c", "void ugctl_log("), Some(("rust/ugctl-core/src/lib.rs", "pub fn log_line"))),
+    ("CRC-16 MODBUS ответа", ("app/common/crc16.c", "ugctl_crc16_modbus"), Some(("rust/superloop/src/crc16.rs", "pub fn modbus"))),
+];
+
+/// Якорь этапа для выбранного вида прошивки.
+pub fn stage_ref(stage: usize, kind: Kind) -> Option<CodeRef> {
+    let (label, c, rust) = STAGES.get(stage)?;
+    let (path, anchor) = if kind.is_rust() { (*rust)? } else { *c };
+    Some(CodeRef::new(*label, path, anchor))
+}
+
+/// Трасса с учётом вида прошивки. У Rust-прошивки обмена nanopb ещё нет: вместо цепочки C
+/// один шаг с честным объяснением и якорями на то, что в Rust уже есть.
+pub fn build_trace_for(t: &Txn, kind: Kind) -> Vec<TraceStep> {
+    if !kind.is_rust() {
+        return build_trace(t);
+    }
+    let missing: Vec<String> =
+        STAGES.iter().filter(|s| s.2.is_none()).map(|s| s.0.to_string()).collect();
+    vec![TraceStep {
+        num: 1,
+        title: format!("{}: обмен nanopb-TCP не реализован", kind.label()),
+        summary: "Кадр не обрабатывается прошивкой: в Rust-версии пока нет Ethernet/TCP и кодека protobuf. Трасса C-прошивки к ней не относится.".into(),
+        details: vec![
+            ("Нет в Rust".into(), missing.join("; ")),
+            ("Путь к обмену".into(), "embassy-net на ETH H743 + FFI к app/dispatch и pb_wire.c, затем micropb (см. ROADMAP 1.7.0)".into()),
+        ],
+        refs: (0..STAGES.len()).filter_map(|i| stage_ref(i, kind)).collect(),
+    }]
 }
 
 /// Построить подробную цепочку прохождения транзакции `t` внутри прошивки.
@@ -609,5 +652,28 @@ mod tests {
 
         let (_, _, refs) = map_device_handler("bu_attenuator_output", pb::CMD_WRITE);
         assert!(refs.iter().any(|r| r.rel_path == "app/drivers/rudat_uart.c"));
+
+        assert_eq!(build_trace_for(&txn, Kind::C).len(), 5);
+        let rust = build_trace_for(&txn, Kind::RustAsync);
+        assert_eq!(rust.len(), 1);
+        assert!(rust[0].title.contains("не реализован"));
+        assert!(rust[0].refs.iter().all(|r| r.rel_path.starts_with("rust/")));
+        assert!(rust[0].refs.iter().any(|r| r.rel_path == "rust/ugctl-core/src/lib.rs"));
+        assert_eq!(stage_ref(0, Kind::RustSuperloop).map(|r| r.rel_path), None);
+        assert_eq!(stage_ref(0, Kind::C).unwrap().rel_path, "app/net/tcp_server.c");
+    }
+
+    /// Якоря C находят строки в настоящих файлах прошивки, якоря Rust — в rust/ (если рядом есть).
+    #[test]
+    fn stage_anchors_resolve() {
+        let fw = std::env::var_os("H7_FW_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| "../H743ZI2".into());
+        for kind in Kind::ALL {
+            for i in 0..STAGES.len() {
+                let Some(r) = stage_ref(i, kind) else { continue };
+                if fw.join(&r.rel_path).is_file() {
+                    assert!(r.resolve_line(Some(&fw)).is_some(), "{kind:?}: {} → {}", r.rel_path, r.anchor);
+                }
+            }
+        }
     }
 }

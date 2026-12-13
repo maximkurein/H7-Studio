@@ -121,6 +121,7 @@ fn known(sh: &Shared, id: &str) -> Option<f64> {
 }
 
 pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
+    super::no_exchange(ui, &sh.pal, sh.cfg.kind());
     let p = sh.pal;
     title(
         ui,

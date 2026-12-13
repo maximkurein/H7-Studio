@@ -2,6 +2,7 @@
 
 use crate::app::{Act, Shared};
 use crate::core::config::Config;
+use crate::core::firmware::Kind;
 use crate::core::openocd::OcdConfig;
 use crate::widgets::*;
 use eframe::egui::{self, RichText};
@@ -115,6 +116,23 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                 egui::TextEdit::singleline(&mut d.fw_dir).desired_width(520.0).hint_text("Авто — самая свежая версия"),
             );
             ui.end_row();
+            ui.label("Вид прошивки");
+            ui.horizontal(|ui| {
+                let built = Kind::parse(env!("H7_FW_KIND")).unwrap_or_default();
+                if ui.selectable_label(d.fw_kind.trim().is_empty(), format!("Авто ({})", built.label())).clicked() {
+                    d.fw_kind.clear();
+                }
+                for k in Kind::ALL {
+                    if ui.selectable_label(d.fw_kind == k.id(), k.label()).clicked() {
+                        d.fw_kind = k.id().into();
+                    }
+                }
+            });
+            ui.end_row();
+            ui.label("ELF для SWD");
+            let hint = d.kind().default_elf().unwrap_or_else(|| "путь к .elf из make / CubeIDE".into());
+            ui.add(egui::TextEdit::singleline(&mut d.elf_path).desired_width(520.0).hint_text(hint));
+            ui.end_row();
             ui.label("Редактор");
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut d.use_cursor, false, "Zed");
@@ -150,10 +168,28 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                 &p,
                 &format!("Выбрана прошивка {}. Применится при запуске или пересборке платы.", firmware_label(&found)),
             );
+            let kind = d.kind();
+            if !found.has(kind) {
+                ui.label(
+                    RichText::new(format!(
+                        "В этой папке нет вида «{}»: нужен {}.",
+                        kind.label(),
+                        if kind.is_rust() { format!("{}/Cargo.toml", kind.crate_dir().unwrap_or_default()) } else { "app/app_main.c".into() }
+                    ))
+                    .small()
+                    .color(p.warn),
+                );
+            } else if kind.is_rust() {
+                hint(
+                    ui,
+                    &p,
+                    "Rust-прошивка: ELF, SWD, g_h7_diag, лог и команды v/r/s работают; обмена nanopb-TCP и моста UGCTL в ней пока нет. Виртуальная плата собирается из rust/ugctl-core через cargo.",
+                );
+            }
         } else if auto {
             hint(ui, &p, "Исходники не найдены. Если в студию встроена прошивка, загрузится она.");
         } else {
-            ui.label(RichText::new("В указанной папке нет app/app_main.c.").small().color(p.warn));
+            ui.label(RichText::new("В указанной папке нет app/app_main.c и rust/<вариант>/Cargo.toml.").small().color(p.warn));
         }
     });
     ui.add_space(8.0);
@@ -175,8 +211,14 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
 }
 
 fn firmware_label(source: &crate::core::firmware::Source) -> String {
-    match source.version {
-        Some([major, minor, patch]) => format!("{major}.{minor}.{patch} · {}", source.path.display()),
-        None => source.path.display().to_string(),
-    }
+    let kinds: Vec<String> = source
+        .kinds
+        .iter()
+        .map(|k| match source.version_of(*k) {
+            Some(v) if *k == Kind::C => v,
+            Some(v) => format!("Rust {v}"),
+            None => k.label().into(),
+        })
+        .collect();
+    format!("{} · {}", kinds.join(" + "), source.path.display())
 }

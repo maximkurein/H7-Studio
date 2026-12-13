@@ -87,7 +87,8 @@ impl St {
             return;
         }
         self.last_scan = Some(std::time::Instant::now());
-        let stamp = editor::latest_app_mtime(root);
+        // Любой вид прошивки: C (app/) и Rust (rust/) — дерево общее.
+        let stamp = editor::latest_app_mtime(root).max(crate::core::firmware::latest_rust_mtime(root));
         if self.root.as_deref() != Some(root) || self.source_stamp != stamp {
             self.source_stamp = stamp;
             self.rescan(root);
@@ -120,7 +121,8 @@ impl St {
                 } else if p
                     .extension()
                     .and_then(|s| s.to_str())
-                    .is_some_and(|x| matches!(x, "c" | "h" | "proto" | "options" | "ld" | "s" | "ioc"))
+                    .is_some_and(|x| matches!(x, "c" | "h" | "rs" | "x" | "proto" | "options" | "ld" | "s" | "ioc"))
+                    || name.eq_ignore_ascii_case("Cargo.toml")
                     || name.eq_ignore_ascii_case("Makefile")
                     || name.eq_ignore_ascii_case("CMakeLists.txt")
                     || name.eq_ignore_ascii_case("version.json")
@@ -129,6 +131,8 @@ impl St {
                         let rel_s = rel.to_string_lossy().replace('\\', "/");
                         if rel_s.ends_with(".c") {
                             index_c_functions(&p, &rel_s, funcs);
+                        } else if rel_s.ends_with(".rs") {
+                            index_rs_functions(&p, &rel_s, funcs);
                         }
                         all.push(rel_s.clone());
                         node.files.push(rel_s);
@@ -186,6 +190,26 @@ fn reload_tab(root: &Path, tab: &mut OpenTab) {
         Err(e) => {
             tab.lines.clear();
             tab.err = Some(format!("{}: {e}", full.display()));
+        }
+    }
+}
+
+/// Функции Rust: строки `fn имя(` / `pub fn имя<…>(` / `async fn` (без разбора макросов).
+fn index_rs_functions(path: &Path, rel: &str, out: &mut Vec<FnItem>) {
+    let Ok(txt) = std::fs::read_to_string(path) else { return };
+    for (idx, line) in txt.lines().enumerate() {
+        let t = line.trim_start();
+        if t.starts_with("//") {
+            continue;
+        }
+        let Some(pos) = t.find("fn ") else { continue };
+        let head = &t[..pos];
+        if !head.split_whitespace().all(|w| matches!(w, "pub" | "pub(crate)" | "async" | "unsafe" | "const" | "extern" | "\"C\"")) {
+            continue;
+        }
+        let name: String = t[pos + 3..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+        if !name.is_empty() {
+            out.push(FnItem { name, rel: rel.to_string(), line: idx + 1 });
         }
     }
 }
@@ -390,7 +414,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
         if let Some(root) = &fw_dir {
-            let dirty = editor::latest_app_mtime(root)
+            let dirty = editor::src_mtime(root, &sh.cfg)
                 .is_some_and(|m| sh.st.vboard_built_mtime > 0 && m > sh.st.vboard_built_mtime);
             let txt = if dirty {
                 format!("⚠ Исходники в {} изменены после последней сборки виртуальной платы", root.display())

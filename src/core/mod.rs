@@ -9,6 +9,7 @@ pub mod config;
 pub mod editor;
 pub mod firmware;
 pub mod frame;
+pub mod fwlog;
 pub mod h743;
 pub mod node;
 pub mod openocd;

@@ -26,6 +26,7 @@ impl Default for St {
 }
 
 pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
+    super::no_exchange(ui, &sh.pal, sh.cfg.kind());
     let p = sh.pal;
     h1(
         ui,

@@ -6,6 +6,7 @@ use crate::worker::Job;
 use eframe::egui::{self, RichText};
 
 pub fn show(ui: &mut egui::Ui, sh: &Shared) {
+    super::no_exchange(ui, &sh.pal, sh.cfg.kind());
     let p = sh.pal;
     h1(ui, &p, "Проверки", "Только чтение, кроме одной попытки WRITE в UNDEFINED (она обязана быть отклонена). Номер слева — шаг START.md.");
     ui.horizontal(|ui| {

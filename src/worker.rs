@@ -227,6 +227,12 @@ pub struct State {
     pub txns: VecDeque<Txn>,
     pub log: VecDeque<LogLine>,
     pub log_port: Option<String>,
+    /// Версия, роль и причина сброса по логу настоящей платы (C и Rust одинаково).
+    pub fw_info: crate::core::fwlog::FwInfo,
+    /// То же по логу виртуальной платы.
+    pub vfw_info: crate::core::fwlog::FwInfo,
+    /// Вид прошивки из настроек (C / Rust): от него зависят обмен, трасса и виртуальная плата.
+    pub fw_kind: crate::core::firmware::Kind,
     pub swd: Option<SwdView>,
     pub checks: Vec<Check>,
     pub checks_t: Option<f64>,
@@ -335,6 +341,10 @@ pub enum Job {
     VRoleTour,
     LogOpen(String),
     LogClose,
+    /// Команда прошивке по VCP (`v`, `r`, `s`, `d` у Rust): в порт лога или в виртуальную плату.
+    LogSend(String),
+    /// Вид прошивки из настроек.
+    FwKind(crate::core::firmware::Kind),
     SwdStart(OcdConfig),
     SwdSim,
     SwdStop,
@@ -430,6 +440,9 @@ impl Worker {
 }
 
 struct Io {
+    /// Вид прошивки, из которого собрана загруженная виртуальная плата.
+    vboard_kind: crate::core::firmware::Kind,
+    fw_kind: crate::core::firmware::Kind,
     ctx: egui::Context,
     st: Arc<Mutex<State>>,
     t0: Instant,
@@ -483,6 +496,8 @@ impl Io {
             }),
             log_sink: Arc::new(Mutex::new(vec![])),
             log_port: None,
+            fw_kind: Default::default(),
+            vboard_kind: Default::default(),
             gdb_port: 0,
             ocd: None,
             timeout: Duration::from_millis(timeout_ms.max(100)),
@@ -538,12 +553,25 @@ impl Io {
         self.client.is_some() && st.virtual_connected() && self.vb.as_ref().is_some_and(|v| Some(v.addr()) == st.link)
     }
 
+    /// Обмен nanopb-TCP есть только у C-прошивки. Для Rust честно сообщить и не подключаться.
+    fn exchange_unavailable(&mut self, what: &str) -> bool {
+        if self.fw_kind.has_exchange() {
+            return false;
+        }
+        self.toast(
+            Tone::Warn,
+            format!("{what}: в Rust-прошивке ({}) ещё нет обмена nanopb-TCP. Доступны ELF, SWD, g_h7_diag, лог и команды VCP.", self.fw_kind.label()),
+        );
+        true
+    }
+
     fn reload_virtual(&mut self, path: &std::path::Path, pg14: Pg14, test: bool) -> bool {
-        self.busy(Some("пересборка виртуальной платы…"));
-        let result = vboard::rebuild_live(path, pg14);
+        self.busy(Some(if self.fw_kind.is_rust() { "сборка Rust-платы (cargo)…" } else { "пересборка виртуальной платы…" }));
+        let result = vboard::rebuild_live_kind(path, self.fw_kind, pg14);
         match &result {
             Ok(info) => {
                 self.vboard_source = Some((path.to_path_buf(), info.built_mtime));
+                self.vboard_kind = self.fw_kind;
                 let msg = format!("Сборка #{} ({}, {:.2} с)", info.gen, info.compiler, info.elapsed_ms as f64 / 1000.0);
                 let t = self.now();
                 let lines = vboard::take_log();
@@ -565,7 +593,7 @@ impl Io {
                 self.toast(Tone::Err, format!("Ошибка пересборки: {short}"));
             }
         }
-        let checks = if test && result.is_ok() && self.virtual_connected() {
+        let checks = if test && result.is_ok() && self.virtual_connected() && self.fw_kind.has_exchange() {
             self.checks();
             let counts = {
                 let st = self.st.lock().unwrap_or_else(|e| e.into_inner());
@@ -762,6 +790,9 @@ impl Io {
 
     fn job(&mut self, j: Job) {
         match j {
+            Job::Connect(..) | Job::Discover(_) if self.exchange_unavailable("Подключение к плате") => {}
+            Job::Bridge(Some(_)) if self.exchange_unavailable("Мост UGCTL") => {}
+            Job::Checks | Job::VRoleTour if self.exchange_unavailable("Автопроверки") => {}
             Job::Connect(role, addr) => {
                 self.busy(Some(&format!("подключение к {addr}")));
                 self.connect(&addr, false, Some(role));
@@ -771,15 +802,16 @@ impl Io {
                 let active_pg14 = self.vb.as_ref().filter(|v| v.port == port).map_or(pg14, |v| v.pg14);
                 let manual = !fw_dir.trim().is_empty();
                 if let Some(path) = crate::core::editor::select_fw_dir(&fw_dir) {
-                    let mtime = crate::core::editor::latest_app_mtime(&path).unwrap_or(0);
-                    if self.vboard_source.as_ref().is_none_or(|(loaded, stamp)| *loaded != path || *stamp != mtime)
+                    let mtime = crate::core::firmware::latest_src_mtime(&path, self.fw_kind).unwrap_or(0);
+                    if (self.vboard_kind != self.fw_kind
+                        || self.vboard_source.as_ref().is_none_or(|(loaded, stamp)| *loaded != path || *stamp != mtime))
                         && !self.reload_virtual(&path, active_pg14, false)
-                        && (manual || self.vboard_source.is_none())
+                        && (manual || self.vboard_source.is_none() || self.fw_kind.is_rust())
                     {
                         return;
                     }
                 } else if manual {
-                    return self.toast(Tone::Err, format!("В {} не найден app/app_main.c", fw_dir.trim()));
+                    return self.toast(Tone::Err, format!("В {} нет прошивки (app/app_main.c или rust/<вариант>/Cargo.toml)", fw_dir.trim()));
                 }
                 if self.vb.as_ref().is_none_or(|v| v.port != port) {
                     self.vb = None;
@@ -797,6 +829,14 @@ impl Io {
                         }
                         Err(e) => return self.toast(Tone::Err, e),
                     }
+                }
+                if !self.fw_kind.has_exchange() {
+                    // Rust-плата работает (роль, шаг 10 мс, лог, команды), но TCP-обмена нет.
+                    self.toast(
+                        Tone::Info,
+                        format!("Виртуальная плата {} запущена: лог и команды VCP на экране «Лог», обмена nanopb-TCP нет", self.fw_kind.label()),
+                    );
+                    return;
                 }
                 let addr = self.vb.as_ref().map(|v| v.addr()).unwrap_or_default();
                 self.connect(&addr, true, None);
@@ -898,6 +938,24 @@ impl Io {
             Job::LogClose => {
                 self.log_port = None;
                 self.edit(|st| st.log_port = None);
+            }
+            Job::LogSend(cmd) => {
+                let line = format!("{}\r", cmd.trim());
+                if let Some(lp) = &self.log_port {
+                    if let Err(e) = lp.send(line.as_bytes()) {
+                        self.toast(Tone::Err, format!("USART3: {e}"));
+                    }
+                } else if self.vb.is_some() {
+                    if !vboard::uart_rx(line.as_bytes()) {
+                        self.toast(Tone::Warn, "Виртуальная плата C не принимает команды VCP");
+                    }
+                } else {
+                    self.toast(Tone::Warn, "Откройте порт лога USART3 или запустите виртуальную плату");
+                }
+            }
+            Job::FwKind(kind) => {
+                self.fw_kind = kind;
+                self.edit(|st| st.fw_kind = kind);
             }
             Job::Image(file) => {
                 self.busy(Some("ELF и DWARF"));
@@ -2524,6 +2582,11 @@ fn sim_swd_regs(snap: &Snapshot) -> Vec<(String, u32, Option<u32>)> {
 
 fn push_log(st: &mut State, t: f64, src: LogSrc, lines: Vec<String>) {
     for text in lines {
+        match src {
+            LogSrc::Port => st.fw_info.apply(&text),
+            LogSrc::Virtual => st.vfw_info.apply(&text),
+            LogSrc::External => {}
+        }
         st.log.push_back(LogLine { t, src, text });
     }
     while st.log.len() > 5000 {

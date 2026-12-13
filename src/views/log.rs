@@ -40,6 +40,45 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         };
         ui.label(RichText::new(src).color(p.muted));
     });
+    // Версия, роль и сброс по логу (одинаково для C и Rust), команды VCP для Rust.
+    let info = if sh.st.log_port.is_some() { &sh.st.fw_info } else { &sh.st.vfw_info };
+    let kind = sh.cfg.kind();
+    ui.horizontal_wrapped(|ui| {
+        if info != &Default::default() {
+            let reset = info
+                .reset_flags
+                .map(|f| format!("сброс 0x{f:08X} ({})", crate::core::catalog::rsr_reasons(f).join(", ")))
+                .unwrap_or_else(|| "сброс —".into());
+            ui.label(
+                RichText::new(format!(
+                    "По логу: версия {} · роль {} {} · {reset}",
+                    info.version.as_deref().unwrap_or("—"),
+                    info.role.map_or("—", |r| r.key()),
+                    info.endpoint.as_deref().unwrap_or("")
+                ))
+                .small()
+                .color(p.fg2),
+            );
+        }
+        let can_send = sh.st.log_port.is_some() || (sh.st.vboard.is_some() && kind.is_rust());
+        if kind.is_rust() || info.is_rust() {
+            ui.separator();
+            ui.label(RichText::new("Команды VCP:").small().color(p.muted));
+            let mut cmds = vec![("v", "версия"), ("r", "роль и адрес"), ("s", "статистика")];
+            if kind == crate::core::firmware::Kind::RustSuperloop {
+                cmds.push(("d", "снимок g_h7_diag"));
+            }
+            for (c, what) in cmds {
+                if ui.add_enabled(can_send, egui::Button::new(RichText::new(c).monospace()))
+                    .on_hover_text(what)
+                    .on_disabled_hover_text("Откройте порт лога USART3 или запустите виртуальную плату")
+                    .clicked()
+                {
+                    sh.job(Job::LogSend(c.into()));
+                }
+            }
+        }
+    });
     ui.add_space(6.0);
     card(ui, &p, "", |ui| {
         egui::ScrollArea::vertical()

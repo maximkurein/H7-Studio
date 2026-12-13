@@ -3,6 +3,7 @@
 
 use crate::app::{Act, Shared};
 use crate::canvas::Canvas;
+use crate::core::diag::Mode;
 use crate::core::h743;
 use crate::fmt;
 use crate::theme::mix;
@@ -25,12 +26,22 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             "Суперцикл, FreeRTOS и причины сброса. Источник данных указан рядом с измерениями.",
         );
 
+        let kind = sh.cfg.kind();
         ui.horizontal_wrapped(|ui| {
+            if kind.is_rust() {
+                if ui.button(format!("Открыть {} в редакторе", kind.main_file())).clicked() {
+                    sh.act(Act::OpenEditor(kind.main_file().into(), Some("fn main".into())));
+                }
+                if ui.button("Открыть rust/h7-diag в редакторе").clicked() {
+                    sh.act(Act::OpenEditor("rust/h7-diag/src/lib.rs".into(), Some("pub struct H7Diag".into())));
+                }
+            } else {
             if ui.button("Открыть main_template_freertos.c в редакторе").clicked() {
                 sh.act(Act::OpenEditor("tools/main_template_freertos.c".into(), Some("osThreadNew".into())));
             }
             if ui.button("Открыть watchdog.c в редакторе").clicked() {
                 sh.act(Act::OpenEditor("app/diag/watchdog.c".into(), Some("ugctl_wdt_service".into())));
+            }
             }
             if sh.st.vboard.is_some() && ui.button("Подать СТОП (INT0 PD12)").clicked() {
                 sh.job(Job::VStopSignal);
@@ -39,7 +50,8 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         ui.add_space(6.0);
 
         execution(ui,sh);
-        let snap=sh.st.vsnap.filter(|_|sh.st.virtual_connected());
+        // Rust-плата без TCP: снимок есть, пока плата запущена.
+        let snap = sh.st.vsnap.filter(|_| sh.st.virtual_connected() || (sh.st.vboard.is_some() && !kind.has_exchange()));
         // Живые метрики (от подключённой платы / виртуальной платы)
         ui.columns(4, |c| {
             let tick_str = snap.map(|s| fmt::uptime((s.tick_ms / 1000) as u64)).unwrap_or_else(|| "—".into());
@@ -57,12 +69,26 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                 .unwrap_or_else(|| ("—".into(), "нет подключения".into()));
             metric_card(&mut c[2], sh, "Кадры TCP", &ok_c, &err_c);
 
-            let role_s = sh.st.param("board_role").unwrap_or("—").to_string();
+            // Без TCP (Rust-прошивка) роль берётся из лога платы.
+            let role_s = sh.st.param("board_role").or(sh.st.vfw_info.role.map(|r| r.key())).unwrap_or("—").to_string();
             let j_s = sh.st.param("board_jumper_state").unwrap_or("—").to_string();
             metric_card(&mut c[3], sh, "Роль / PG14", &role_s, &format!("перемычка: {j_s}"));
         });
 
         ui.add_space(8.0);
+        if kind == crate::core::firmware::Kind::RustAsync {
+            embassy_model(ui, sh);
+            return;
+        }
+        if kind == crate::core::firmware::Kind::RustSuperloop {
+            card(ui, &p, "Справочно · Rust-суперцикл (rust/superloop)", |ui| {
+                para(ui, &p, "Один цикл без RTOS, как C по умолчанию: SysTick 1 кГц, флаг СТОП из EXTI15_10, шаг 10 мс (ugctl_core::Board), команды VCP без блокировки, IWDG кормится в конце прохода. g_h7_diag: mode = 2, период и работа шага по DWT, запас MSP, irq[0] — прерывания СТОП. Задач, кучи, очередей нет.");
+                if ui.small_button("Код").clicked() {
+                    sh.act(Act::OpenCode("rust/superloop/src/main.rs".into(), Some("loop {".into())));
+                }
+            });
+            return;
+        }
         ui.collapsing("Справочно · проектная конфигурация FreeRTOS и схема задач",|ui|{
         ui.columns(2, |cols| {
             card(&mut cols[0], &p, "Задачи FreeRTOS и стеки", |ui| {
@@ -309,34 +335,42 @@ fn execution(ui: &mut egui::Ui, sh: &Shared) {
         }
         if let Some(report) = &swd.report {
             let d = &report.0;
-            card(ui, &sh.pal, if d[2] == 1 { "SWD · FreeRTOS" } else { "SWD · суперцикл" }, |ui| {
+            let mode = report.mode();
+            card(ui, &sh.pal, mode.title(), |ui| {
                 timing(ui, &swd.timing.iter().copied().collect::<Vec<_>>());
-                ui.label(format!(
-                    "Сеть {} мкс · минимум MSP {} Б · свободная куча {} Б · минимум {} Б · PVD {}",
-                    value(d[5]),
-                    value(d[6]),
-                    value(d[7]),
-                    value(d[8]),
-                    value(d[11])
-                ));
+                match mode {
+                    Mode::Embassy => ui.label(format!(
+                        "Опоздание шага 10 мс (макс.) {} мкс · минимум MSP {} Б (общий стек задач) · кучи нет · PVD {}",
+                        value(d[5]),
+                        value(d[6]),
+                        value(d[11])
+                    )),
+                    Mode::RustSuperloop => ui.label(format!(
+                        "Минимум MSP {} Б · кучи нет · PVD {}",
+                        value(d[6]),
+                        value(d[11])
+                    )),
+                    _ => ui.label(format!(
+                        "Сеть {} мкс · минимум MSP {} Б · свободная куча {} Б · минимум {} Б · PVD {}",
+                        value(d[5]),
+                        value(d[6]),
+                        value(d[7]),
+                        value(d[8]),
+                        value(d[11])
+                    )),
+                };
                 ui.label(format!(
                     "Счётчики IRQ 0…7   {}",
                     d[12..20].iter().map(|x| value(*x)).collect::<Vec<_>>().join("   ")
                 ));
-                if d[2] == 1 {
+                if mode == Mode::CRtos {
                     ui.label(format!("В очереди {} · ждут мьютекс {}", value(d[9]), value(d[10])));
-                    for t in d[20..].chunks_exact(6).filter(|a| a[0] != u32::MAX) {
-                        let name: Vec<_> =
-                            t[..3].iter().flat_map(|v| v.to_le_bytes()).take_while(|v| *v != 0).collect();
-                        let state = ["выполняется", "готова", "ожидает", "приостановлена", "удалена"]
-                            .get(t[3] as usize)
-                            .unwrap_or(&"—");
-                        let cpu = if t[4] <= 1000 { format!("{:.1} %", t[4] as f32 / 10.) } else { "—".into() };
-                        ui.monospace(format!(
-                            "{} · {state} · CPU {cpu} · минимум стека {} Б",
-                            String::from_utf8_lossy(&name),
-                            value(t[5])
-                        ));
+                }
+                if mode.has_tasks() {
+                    for (name, state, cpu, stack) in report.tasks() {
+                        let cpu = if cpu <= 1000 { format!("{:.1} %", cpu as f32 / 10.) } else { "—".into() };
+                        let stack = if mode == Mode::Embassy { "общий".into() } else { format!("{} Б", value(stack)) };
+                        ui.monospace(format!("{name} · {} · CPU {cpu} · минимум стека {stack}", mode.state_name(state)));
                     }
                 }
             });
@@ -362,9 +396,62 @@ fn execution(ui: &mut egui::Ui, sh: &Shared) {
             l.text.contains("FAULT_PREV:")
                 || l.text.contains("BOOT: reset_flags=")
                 || l.text.contains("RTOS: tasks created")
+                || l.text.contains("=== UGCTL STM32H743")
         })
         .take(4)
     {
         ui.monospace(format!("{:.2} с · {:?} · {}", l.t, l.src, l.text));
     }
+}
+
+/// Модель Embassy для `rust/async`: исполнитель, задачи, тик embassy-time, что измеряется.
+fn embassy_model(ui: &mut egui::Ui, sh: &Shared) {
+    let p = sh.pal;
+    let report = sh.st.swd.as_ref().filter(|s| !s.sim).and_then(|s| s.report.as_ref()).filter(|r| r.mode() == Mode::Embassy);
+    card(ui, &p, "Embassy · исполнитель rust/async", |ui| {
+        para(
+            ui,
+            &p,
+            &format!(
+                "Один executor-thread на стеке MSP, без кучи и без RTOS. Задача выполняется до ближайшего .await; \
+                 время — embassy-time, тик {} Гц (~{:.1} мкс). Опоздание шага 10 мс — главная метрика кооперативного \
+                 исполнителя: длинный участок без .await задерживает все задачи.",
+                h743::EMBASSY_TICK_HZ,
+                1e6 / h743::EMBASSY_TICK_HZ as f64
+            ),
+        );
+        if let Some(r) = report {
+            let late = r.0[5];
+            ui.label(RichText::new(format!("Опоздание шага (макс., SWD): {} мкс", value(late))).strong().color(if late != u32::MAX && late > 1000 { p.warn } else { p.ok }));
+        } else {
+            hint(ui, &p, "Измерений нет: загрузите ELF ugctl-async, сверьте Flash и включите SWD — придёт g_h7_diag с mode = 3.");
+        }
+        let live: Vec<(String, u32, u32, u32)> = report.map(|r| r.tasks()).unwrap_or_default();
+        egui::Grid::new("embassy_tasks").num_columns(5).spacing([10.0, 6.0]).striped(true).show(ui, |ui| {
+            for h in ["Задача", "Будит", "Состояние", "CPU", "Код"] {
+                ui.label(RichText::new(h).strong().color(p.fg2));
+            }
+            ui.end_row();
+            for t in h743::EMBASSY_TASKS {
+                ui.label(RichText::new(t.name).monospace().strong().color(p.accent)).on_hover_text(t.role);
+                ui.label(RichText::new(t.wake).small().color(p.fg2));
+                let m = live.iter().find(|l| l.0 == t.name);
+                ui.label(m.map_or("—", |l| Mode::Embassy.state_name(l.1)));
+                ui.label(m.filter(|l| l.2 <= 1000).map_or("—".into(), |l| format!("{:.1} %", l.2 as f32 / 10.)));
+                if ui.small_button("Код").clicked() {
+                    sh.act(Act::OpenCode(h743::EMBASSY_FILE.into(), Some(t.anchor.into())));
+                }
+                ui.end_row();
+            }
+        });
+    });
+    card(ui, &p, "Что на Embassy измеряется честно", |ui| {
+        egui::Grid::new("embassy_notes").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+            for (k, v) in h743::EMBASSY_NOTES {
+                ui.label(RichText::new(*k).strong());
+                ui.label(RichText::new(*v).small());
+                ui.end_row();
+            }
+        });
+    });
 }

@@ -1,0 +1,16 @@
+# Автономная Rust-фикстура DWARF для тестов elf.rs. Не прошивать: периферия не настраивается.
+[package]
+name = "h7-rust-fixture"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+
+[profile.release]
+opt-level = 1
+debug = 2
+panic = "abort"
+codegen-units = 1
+
+[workspace]

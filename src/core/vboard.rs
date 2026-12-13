@@ -3,6 +3,7 @@
 //! подключаются и студия, и `ugctl-node backend BU stm32 127.0.0.1:<порт>`.
 
 use super::catalog::Role;
+use super::firmware::Kind;
 use std::ffi::{c_char, c_void, CString};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -116,13 +117,21 @@ mod ffi {
 }
 
 const EMBEDDED_VBOARD_H: &str = include_str!("../../vboard/vboard.h");
+/// Виртуальная плата для Rust-прошивки (cdylib поверх `rust/ugctl-core`).
+const EMBEDDED_RUST_LIB: &str = include_str!("../../vboard/rust/lib.rs");
 const EMBEDDED_HAL_MOCK_C: &str = include_str!("../../vboard/hal_mock.c");
 
 pub const AVAILABLE: bool = cfg!(not(no_vboard));
 
 /// Папка прошивки, из которой собрана виртуальная плата.
 pub fn fw_dir() -> Option<&'static str> {
-    option_env!("H7_FW_DIR")
+    // Без встроенной платы build.rs не задаёт H7_FW_DIR, но option_env! видит и переменную
+    // окружения сборки (например, H7_FW_DIR на несуществующую папку).
+    if AVAILABLE {
+        option_env!("H7_FW_DIR")
+    } else {
+        None
+    }
 }
 
 /// Результат горячей пересборки виртуальной платы из исходников `app/`.
@@ -227,6 +236,8 @@ struct Api {
     vb_take_log: unsafe extern "C" fn(*mut u8, usize) -> usize,
     vb_set_temp_c: unsafe extern "C" fn(f32),
     vb_external_interrupt: unsafe extern "C" fn(),
+    /// Расширение ABI у Rust-платы: байты с VCP (команды прошивке). У C-платы нет.
+    vb_uart_rx: Option<unsafe extern "C" fn(*const u8, usize)>,
 }
 
 impl Api {
@@ -242,6 +253,7 @@ impl Api {
             vb_take_log: ffi::vb_take_log,
             vb_set_temp_c: ffi::vb_set_temp_c,
             vb_external_interrupt: ffi::vb_external_interrupt,
+            vb_uart_rx: None,
         }
     }
 
@@ -257,6 +269,7 @@ impl Api {
                 vb_take_log: lib.sym("vb_take_log")?,
                 vb_set_temp_c: lib.sym("vb_set_temp_c")?,
                 vb_external_interrupt: lib.sym("vb_external_interrupt")?,
+                vb_uart_rx: lib.sym("vb_uart_rx").ok(),
                 _lib: Some(lib),
             })
         }
@@ -330,6 +343,19 @@ pub fn take_log() -> Vec<String> {
 
 pub fn set_temp(c: f32) {
     let _ = with_core(|_, api| unsafe { (api.vb_set_temp_c)(c) });
+}
+
+/// Байты в VCP виртуальной платы. `false` — плата не принимает команды (C-плата).
+pub fn uart_rx(bytes: &[u8]) -> bool {
+    with_core(|_, api| match api.vb_uart_rx {
+        // SAFETY: буфер жив на время вызова.
+        Some(f) => unsafe {
+            f(bytes.as_ptr(), bytes.len());
+            true
+        },
+        None => false,
+    })
+    .unwrap_or(false)
 }
 
 pub fn external_interrupt() {
@@ -414,7 +440,14 @@ pub fn rebuild_live(fw_dir: &Path, pg14: Pg14) -> Result<ReloadInfo, String> {
     if crate::core::editor::latest_app_mtime(fw_dir) != Some(built_mtime) {
         return Err("Исходники изменились во время сборки. Повторите сборку.".into());
     }
-    let dyn_lib = DynLib::load(&out_lib)?;
+    install(&out_lib, pg14)?;
+    LIVE_GEN.store(next_gen, Ordering::Relaxed);
+    Ok(ReloadInfo { gen: next_gen, elapsed_ms: t0.elapsed().as_millis() as u64, compiler, built_mtime })
+}
+
+/// Загрузить собранную библиотеку платы и подменить ею текущую (TCP-сервер не трогаем).
+fn install(out_lib: &Path, pg14: Pg14) -> Result<(), String> {
+    let dyn_lib = DynLib::load(out_lib)?;
     let new_api = Api::from_lib(dyn_lib)?;
 
     {
@@ -434,9 +467,106 @@ pub fn rebuild_live(fw_dir: &Path, pg14: Pg14) -> Result<ReloadInfo, String> {
             }
         }
     }
+    Ok(())
+}
 
+/// Пересборка для выбранного вида прошивки: C — `app/` через cc, Rust — `rust/ugctl-core`
+/// через cargo (cdylib с тем же ABI `vb_*`).
+pub fn rebuild_live_kind(fw_dir: &Path, kind: Kind, pg14: Pg14) -> Result<ReloadInfo, String> {
+    if kind.is_rust() {
+        rebuild_live_rust(fw_dir, kind, pg14)
+    } else {
+        rebuild_live(fw_dir, pg14)
+    }
+}
+
+fn cargo_bin() -> PathBuf {
+    if let Some(c) = std::env::var_os("CARGO").map(PathBuf::from).filter(|p| p.is_file()) {
+        return c;
+    }
+    let home = dirs::home_dir().map(|h| h.join(".cargo/bin").join(if cfg!(windows) { "cargo.exe" } else { "cargo" }));
+    home.filter(|p| p.is_file()).unwrap_or_else(|| crate::core::config::find_tool("cargo"))
+}
+
+/// Собрать Rust-плату: временный крейт cdylib с path-зависимостью на `<fw>/rust/ugctl-core`.
+/// Папка сборки постоянная для пары (прошивка, вид), поэтому повторная сборка инкрементальная.
+pub fn rebuild_live_rust(fw_dir: &Path, kind: Kind, pg14: Pg14) -> Result<ReloadInfo, String> {
+    let t0 = Instant::now();
+    let core_dir = fw_dir.join("rust/ugctl-core");
+    if !core_dir.join("Cargo.toml").is_file() {
+        return Err(format!(
+            "В {} нет rust/ugctl-core: виртуальная плата для Rust собирается из общего ядра прошивки (ветка exp/rust-studio)",
+            fw_dir.display()
+        ));
+    }
+    let version = super::firmware::rust_version(fw_dir, kind).unwrap_or_else(|| "0.0.0-rust".into());
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        fw_dir.hash(&mut h);
+        h.finish()
+    };
+    let stage = std::env::temp_dir().join(format!("h7-studio-vboard-rust-{key:016x}"));
+    std::fs::create_dir_all(stage.join("src")).map_err(|e| format!("mkdir {}: {e}", stage.display()))?;
+    let core_path = core_dir.canonicalize().unwrap_or(core_dir).to_string_lossy().replace('\\', "/");
+    let manifest = format!(
+        "[package]\nname = \"h7vboard_rust\"\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n\n\
+         [lib]\npath = \"src/lib.rs\"\ncrate-type = [\"cdylib\"]\n\n\
+         [dependencies]\nugctl-core = {{ path = \"{core_path}\" }}\n\n\
+         [profile.release]\nopt-level = 1\ndebug = 0\n\n[workspace]\n"
+    );
+    let write_if_changed = |path: PathBuf, text: &str| -> Result<(), String> {
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(text) {
+            std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        Ok(())
+    };
+    write_if_changed(stage.join("Cargo.toml"), &manifest)?;
+    write_if_changed(stage.join("src/lib.rs"), EMBEDDED_RUST_LIB)?;
+
+    let built_mtime = super::firmware::latest_src_mtime(fw_dir, kind).unwrap_or(0);
+    let mut cmd = Command::new(cargo_bin());
+    cmd.current_dir(&stage)
+        .args(["build", "--release", "--offline", "--quiet", "--target-dir"])
+        .arg(stage.join("target"))
+        .env("H7_VB_FW_VERSION", &version)
+        .env("H7_VB_FW_KIND", kind.id());
+    for var in ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_WRAPPER"] {
+        cmd.env_remove(var);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().map_err(|e| format!("cargo: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("Ошибка сборки cargo (Rust-плата):\n{}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    if super::firmware::latest_src_mtime(fw_dir, kind) != Some(built_mtime) {
+        return Err("Исходники изменились во время сборки. Повторите сборку.".into());
+    }
+    let (prefix, ext) = if cfg!(windows) {
+        ("", "dll")
+    } else if cfg!(target_os = "macos") {
+        ("lib", "dylib")
+    } else {
+        ("lib", "so")
+    };
+    let built = stage.join("target/release").join(format!("{prefix}h7vboard_rust.{ext}"));
+    let next_gen = LIVE_GEN.load(Ordering::Relaxed) + 1;
+    let stamp = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    // Копия под новым именем: dlopen кэширует по пути, а DynLib удаляет файл при выгрузке.
+    let live = stage.join(format!("h7vboard_rust_live_{next_gen}_{stamp}.{ext}"));
+    std::fs::copy(&built, &live).map_err(|e| format!("{}: {e}", built.display()))?;
+    install(&live, pg14)?;
     LIVE_GEN.store(next_gen, Ordering::Relaxed);
-    Ok(ReloadInfo { gen: next_gen, elapsed_ms: t0.elapsed().as_millis() as u64, compiler, built_mtime })
+    Ok(ReloadInfo {
+        gen: next_gen,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+        compiler: format!("cargo · Rust {version}"),
+        built_mtime,
+    })
 }
 
 fn compile_shared_lib(
@@ -684,6 +814,84 @@ fn serve(mut sock: TcpStream, peer: Option<SocketAddr>, stop: Arc<AtomicBool>) {
     }
     if logged_conn {
         push_event(VEvent::Disconnected(peer_str));
+    }
+}
+
+/// Rust-плата через cdylib: нужен `rust/ugctl-core` в папке прошивки (`H7_FW_DIR`,
+/// иначе `../H743ZI2-rust-studio` или `../H743ZI2`). Без него тест пропускается.
+#[cfg(test)]
+mod rust_tests {
+    use super::*;
+
+    fn rust_fw() -> Option<PathBuf> {
+        std::env::var_os("H7_FW_DIR")
+            .map(PathBuf::from)
+            .into_iter()
+            .chain(["../H743ZI2-rust-studio".into(), "../H743ZI2".into()])
+            .find(|p| p.join("rust/ugctl-core/Cargo.toml").is_file() && p.join("rust/async/Cargo.toml").is_file())
+    }
+
+    #[test]
+    fn rust_cdylib_vb_abi() {
+        let Some(fw) = rust_fw() else {
+            eprintln!("пропуск: нет rust/ugctl-core рядом (H7_FW_DIR)");
+            return;
+        };
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let info = rebuild_live_rust(&fw, Kind::RustAsync, Pg14::High).expect("cargo build Rust-платы");
+        assert!(info.compiler.contains("cargo"));
+        let log = take_log().join("\n");
+        assert!(log.contains("=== UGCTL STM32H743 0.1.0-rust-async ==="), "{log}");
+        assert!(log.contains("BOOT: reset_flags=0x"), "{log}");
+        assert!(log.contains("ROLE: BZ (pin=PG14 raw=1 reads=16/16 jumper=closed ip=192.168.1.51:50052)"), "{log}");
+        let s = snapshot();
+        assert_eq!((Role::from_fw(s.role), s.tcp_port, s.ip, s.jumper), (Role::Bz, 50052, [192, 168, 1, 51], 1));
+        assert!(s.reason().contains("rust-async"));
+        for _ in 0..100 {
+            step();
+        }
+        let s = snapshot();
+        assert!(s.iwdg_kicks >= 100);
+        assert!(uart_rx(b"v\rs\r"));
+        external_interrupt();
+        let log = take_log().join("\n");
+        assert!(log.contains("VERSION: 0.1.0-rust-async") && log.contains("STAT: uptime="), "{log}");
+        assert!(log.contains("STOP: edge PD12=1"), "{log}");
+        assert!(process(&[0, 0, 0, 0, 1]).is_empty(), "обмена nanopb в Rust-прошивке нет");
+
+        reset(Pg14::Bounce);
+        let s = snapshot();
+        assert_eq!((Role::from_fw(s.role), Role::from_fw(s.last_role), s.leds[2]), (Role::Undefined, Role::Bz, 1));
+        assert!(take_log().iter().any(|l| l.contains("ROLE: UNDEFINED") && l.contains("reads=8/16")));
+        let fw_log: Vec<_> = take_log();
+        assert!(fw_log.is_empty());
+
+        // Повторная сборка инкрементальная и снова грузится (горячая подмена).
+        let again = rebuild_live_kind(&fw, Kind::RustSuperloop, Pg14::Low).unwrap();
+        assert!(again.gen > info.gen);
+        assert!(take_log().iter().any(|l| l.contains("0.1.0-rust-superloop") && l.contains("===")));
+        assert_eq!(Role::from_fw(snapshot().role), Role::Bu);
+        let mut f = crate::core::fwlog::FwInfo::default();
+        vboard_reset_and_parse(&mut f);
+        assert_eq!(f.role, Some(Role::Bu));
+        assert!(f.is_rust());
+
+        // Вернуть C-плату для остальных тестов процесса.
+        #[cfg(not(no_vboard))]
+        {
+            let mut g = CORE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(c) = g.as_mut() {
+                c.api = Some(Api::builtin());
+                c.log_tail.clear();
+            }
+        }
+    }
+
+    fn vboard_reset_and_parse(f: &mut crate::core::fwlog::FwInfo) {
+        reset(Pg14::Low);
+        for l in take_log() {
+            f.apply(&l);
+        }
     }
 }
 

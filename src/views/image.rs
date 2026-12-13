@@ -13,7 +13,14 @@ pub fn matched(sh: &Shared) -> bool {
 }
 pub fn bar(ui: &mut egui::Ui, sh: &Shared) {
     let id = egui::Id::new("elf_path");
-    let mut path = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_default();
+    let mut path = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| {
+        // Подсказка из настроек: ELF выбранного вида (у Rust — target/…/ugctl-<вариант>).
+        editor::resolve_fw_dir(&sh.cfg)
+            .and_then(|root| sh.cfg.elf_for(&root))
+            .filter(|p| p.is_file())
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+    });
     if let Some(p) = ui.input(|i| {
         i.raw.dropped_files.iter().find_map(|f| f.path.clone().filter(|p| p.extension().is_some_and(|x| x == "elf")))
     }) {
@@ -46,7 +53,13 @@ pub fn bar(ui: &mut egui::Ui, sh: &Shared) {
                 None => ui.colored_label(sh.pal.muted, "Flash не сверена"),
             };
             if sh.st.stale {
-                ui.colored_label(sh.pal.warn, "app/ новее ELF");
+                ui.colored_label(
+                    sh.pal.warn,
+                    if img.kind.is_rust() { "исходники rust/ новее ELF — cargo build --release" } else { "app/ новее ELF" },
+                );
+            }
+            if img.kind.is_rust() {
+                ui.colored_label(sh.pal.muted, img.kind.label());
             }
             if !img.warning.is_empty() {
                 ui.colored_label(sh.pal.warn, &img.warning);
@@ -62,7 +75,8 @@ pub fn bar(ui: &mut egui::Ui, sh: &Shared) {
 fn address(ui: &mut egui::Ui, sh: &Shared, img: &Image, addr: u32) {
     let text = format!("0x{addr:08X}");
     if let Some((file, n)) = img.location(addr) {
-        if ui.link(text).on_hover_text(format!("{file}:{n}")).clicked() {
+        let ext = if crate::core::elf::is_external(file) { " · внешний код (крейт или core)" } else { "" };
+        if ui.link(text).on_hover_text(format!("{file}:{n}{ext}")).clicked() {
             sh.act(Act::OpenCode(file.clone(), Some(n.to_string())))
         }
     } else {

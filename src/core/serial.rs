@@ -1,4 +1,5 @@
-//! Лог USART3 (ST-Link VCP, 115200 8N1): список портов и фоновое чтение строк.
+//! Лог USART3 (ST-Link VCP, 115200 8N1): список портов, фоновое чтение строк и
+//! отправка команд прошивке (у Rust-прототипов `v`, `r`, `s`).
 
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,6 +39,8 @@ pub fn list_ports() -> Vec<PortInfo> {
 pub struct LogPort {
     stop: Arc<AtomicBool>,
     pub error: Arc<Mutex<Option<String>>>,
+    /// Вторая ручка того же порта для команд прошивке (`v`, `r`, `s`).
+    writer: Mutex<Box<dyn serialport::SerialPort>>,
 }
 
 impl LogPort {
@@ -46,6 +49,7 @@ impl LogPort {
             .timeout(Duration::from_millis(50))
             .open()
             .map_err(|e| format!("{name}: {e} (порт занят другой программой?)"))?;
+        let writer = Mutex::new(port.try_clone().map_err(|e| format!("{name}: {e}"))?);
         let stop = Arc::new(AtomicBool::new(false));
         let error = Arc::new(Mutex::new(None));
         let (stop2, err2) = (stop.clone(), error.clone());
@@ -78,7 +82,14 @@ impl LogPort {
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(LogPort { stop, error })
+        Ok(LogPort { stop, error, writer })
+    }
+
+    /// Отправить байты в VCP (команда прошивке вместе с `\r`).
+    pub fn send(&self, bytes: &[u8]) -> Result<(), String> {
+        use std::io::Write;
+        let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        w.write_all(bytes).and_then(|_| w.flush()).map_err(|e| e.to_string())
     }
 }
 

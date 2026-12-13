@@ -34,11 +34,12 @@ impl Default for St {
 }
 
 pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
+    super::no_exchange(ui, &sh.pal, sh.cfg.kind());
     let p = sh.pal;
     let fw_dir = editor::resolve_fw_dir(&sh.cfg);
     let dirty = fw_dir
         .as_deref()
-        .and_then(editor::latest_app_mtime)
+        .and_then(|r| editor::src_mtime(r, &sh.cfg))
         .is_some_and(|m| sh.st.vboard_built_mtime > 0 && m > sh.st.vboard_built_mtime);
 
     journal_tabs(ui, sh, 0);
@@ -222,7 +223,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
 
 fn show_trace_panel(ui: &mut egui::Ui, sh: &Shared, t: &crate::worker::Txn, fw_dir: Option<&std::path::Path>) {
     let p = sh.pal;
-    let steps = trace::build_trace(t);
+    let steps = trace::build_trace_for(t, sh.cfg.kind());
     card(ui, &p, &format!("Подробный разбор: 0x{:02x} {} ({:.1} мс)", t.tag, t.what, t.ms), |ui| {
         ui.horizontal_wrapped(|ui| {
             if t.external && t.what.starts_with("UGCTL") {

@@ -1,6 +1,7 @@
 //! Настройки студии: `~/.config/h7-studio/config.json` (Windows: %APPDATA%).
 
 use super::catalog::Role;
+use super::firmware::Kind;
 use super::openocd::OcdConfig;
 use super::vboard::{Pg14, DEFAULT_PORT};
 use std::path::{Path, PathBuf};
@@ -24,6 +25,11 @@ pub struct Config {
     pub poll_ms: u64,
     /// Путь к папке прошивки STM32H743 (для Zed и горячей пересборки виртуальной платы).
     pub fw_dir: String,
+    /// Вид прошивки: `c`, `rust-superloop`, `rust-async`; пусто — как собрана студия
+    /// (`H7_FW_KIND`, по умолчанию C).
+    pub fw_kind: String,
+    /// ELF для SWD; пусто — по умолчанию для вида (у Rust `rust/<вариант>/target/…/ugctl-<вариант>`).
+    pub elf_path: String,
     /// Путь к редактору Zed (пусто = автопоиск `zed` / `zed.exe`).
     pub zed_exe: String,
     pub use_cursor: bool,
@@ -95,6 +101,8 @@ impl Default for Config {
             timeout_ms: 1000,
             poll_ms: 1000,
             fw_dir: String::new(),
+            fw_kind: String::new(),
+            elf_path: String::new(),
             zed_exe: String::new(),
             use_cursor: false,
             cursor_exe: String::new(),
@@ -145,6 +153,24 @@ impl Config {
         }
     }
 
+    /// Выбранный вид прошивки.
+    pub fn kind(&self) -> Kind {
+        let built = Kind::parse(env!("H7_FW_KIND")).unwrap_or_default();
+        if self.fw_kind.trim().is_empty() {
+            built
+        } else {
+            Kind::parse(&self.fw_kind).unwrap_or(built)
+        }
+    }
+
+    /// ELF по умолчанию: заданный путь (относительный — от папки прошивки) или путь вида.
+    pub fn elf_for(&self, fw_root: &Path) -> Option<PathBuf> {
+        let given = self.elf_path.trim();
+        let rel = if given.is_empty() { self.kind().default_elf()? } else { given.to_string() };
+        let p = PathBuf::from(rel);
+        Some(if p.is_absolute() { p } else { fw_root.join(p) })
+    }
+
     pub fn addr(&self, r: Role) -> &str {
         match r {
             Role::Bu => &self.addr_bu,
@@ -184,5 +210,16 @@ mod tests {
         assert!(c.ocd.args.iter().any(|a| a == "target/stm32h7x.cfg"));
         let old: Config = serde_json::from_str(r#"{"dark":false}"#).unwrap();
         assert!(!old.dark && old.vboard_port == DEFAULT_PORT);
+        assert_eq!(old.kind(), Kind::parse(env!("H7_FW_KIND")).unwrap(), "старый config.json — вид из сборки");
+        let rust: Config = serde_json::from_str(r#"{"fw_kind":"rust-async"}"#).unwrap();
+        assert_eq!(rust.kind(), Kind::RustAsync);
+        assert_eq!(
+            rust.elf_for(Path::new("/fw")).unwrap(),
+            Path::new("/fw/rust/async/target/thumbv7em-none-eabihf/release/ugctl-async")
+        );
+        let c = Config { fw_kind: "c".into(), ..Config::default() };
+        assert_eq!(c.elf_for(Path::new("/fw")), None);
+        let abs = Config { elf_path: "/x/fw.elf".into(), ..c };
+        assert_eq!(abs.elf_for(Path::new("/fw")).unwrap(), Path::new("/x/fw.elf"));
     }
 }

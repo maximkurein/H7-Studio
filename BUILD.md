@@ -100,9 +100,9 @@ powershell -ExecutionPolicy Bypass -File .\build_windows.ps1 -FwDir "C:\путь
 Скрипт прогоняет `cargo test --locked`, собирает `--release`, упаковывает portable `.zip`, формирует `target\icon.ico` из `assets/icon.png`, вызывает `ISCC.exe` по [`installer.iss`](installer.iss) и считает SHA-256:
 
 ```text
-release\v1.6.0\
-  H7-Studio-v1.6.0-windows-x64-setup.exe   установщик (в %LOCALAPPDATA%\Programs\H7 Studio, без прав администратора)
-  H7-Studio-v1.6.0-windows-x64.zip         та же программа без установки
+release\v1.7.0\
+  H7-Studio-v1.7.0-windows-x64-setup.exe   установщик (в %LOCALAPPDATA%\Programs\H7 Studio, без прав администратора)
+  H7-Studio-v1.7.0-windows-x64.zip         та же программа без установки
   checksum-windows.txt                     контрольные суммы SHA-256
 ```
 
@@ -152,9 +152,9 @@ H7_FW_DIR=~/Project/ProjectSTM/H743ZI2 python3 build_macos.py --universal
 Результат (вместо `arm64` будет `x64` или `universal`):
 
 ```text
-release/v1.6.0/
-  H7-Studio-v1.6.0-macos-arm64.dmg
-  H7-Studio-v1.6.0-macos-arm64.app.zip
+release/v1.7.0/
+  H7-Studio-v1.7.0-macos-arm64.dmg
+  H7-Studio-v1.7.0-macos-arm64.app.zip
   checksum.txt
 ```
 
@@ -203,6 +203,27 @@ sudo usermod -aG dialout "$USER"
 
 Для SWD через OpenOCD поставьте пакет `openocd` и udev-правила ST-Link (обычно ставятся вместе с `openocd` или `stlink-tools`).
 
+### Rust-прошивка (`H7_FW_KIND`)
+
+Встроенная виртуальная плата всегда собирается из C `app/`. Для Rust-прошивки (`exp/rust`)
+студия собирает плату при запуске: копирует шаблон `vboard/rust/lib.rs` во временную папку,
+добавляет path-зависимость на `<прошивка>/rust/ugctl-core` и вызывает `cargo build --release
+--offline` (cdylib с тем же C-ABI `vb_*`, что `vboard/vboard.h`). Нужен только cargo; без
+`rust/ugctl-core` студия честно сообщает, что Rust-плату собрать не из чего.
+
+`H7_FW_KIND` задаёт вид прошивки по умолчанию: `c` (по умолчанию), `rust-superloop`,
+`rust-async`. Настройка «Вид прошивки» в GUI важнее.
+
+```bash
+H7_FW_DIR=~/Project/ProjectSTM/H743ZI2 H7_FW_KIND=rust-async cargo build --release
+```
+
+Чтобы собрать сами Rust-ELF и Rust-фикстуру тестов, один раз нужен target:
+
+```bash
+rustup target add thumbv7em-none-eabihf
+```
+
 ---
 
 ## Тесты, линтер и скриншоты
@@ -216,6 +237,18 @@ cargo clippy --all-targets -- -D warnings
 
 - С найденной прошивкой (`H7_FW_DIR`) выполняются **24 теста**, включая прогон реального кода прошивки по TCP во всех трёх ролях (`BU`, `BZ`, `UNDEFINED`) и мост UGCTL (gRPC → студия → виртуальная плата).
 - Без прошивки (`no_vboard`) тесты виртуальной платы пропускаются.
+- В 1.7.0 всего 51 тест, 3 из них `#[ignore]` (нужны собранные ELF). Rust-плата через cdylib
+  (`rust_cdylib_vb_abi`) проверяется, если рядом есть `rust/ugctl-core` (`H7_FW_DIR`,
+  `../H743ZI2-rust-studio` или `../H743ZI2`), иначе тест пропускается.
+- ELF-тесты с фикстурами:
+
+  ```bash
+  sh tests/elf/build.sh          # C: crc16.c из прошивки
+  sh tests/rust_elf/build.sh     # Rust: no_std-крейт под thumbv7em-none-eabihf
+  (cd ../H743ZI2/rust/superloop && cargo build --release)
+  (cd ../H743ZI2/rust/async && cargo build --release)
+  H7_FW_DIR=../H743ZI2 cargo test -- --include-ignored
+  ```
 - Тест моста занимает порты `50171`/`50172` на `127.0.0.1`; скриншот-режим (`APP_SHOTS`) поднимает мост на `50151`/`50152`, чтобы не мешать запущенному UGCTL Server Node.
 
 Автоматический проход всех экранов в тёмной и светлой темах (`NN_View_theme.bmp`, виртуальная плата и мост поднимаются сами). Картинки для README лежат в `docs/screens/` (PNG, ширина 1440):

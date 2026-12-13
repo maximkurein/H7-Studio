@@ -8,6 +8,11 @@ use std::process::Command;
 
 pub use firmware::latest_app_mtime;
 
+/// Последнее изменение исходников выбранного в настройках вида прошивки.
+pub fn src_mtime(root: &Path, cfg: &Config) -> Option<u64> {
+    firmware::latest_src_mtime(root, cfg.kind())
+}
+
 pub fn firmware_sources() -> Vec<Source> {
     let paths = std::env::var_os("H7_FW_DIR")
         .filter(|p| !p.is_empty())

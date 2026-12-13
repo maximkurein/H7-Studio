@@ -1,6 +1,6 @@
 ---
 name: h7-studio
-description: Разработка и проверка H7 Studio на Rust/egui для NUCLEO-H743ZI2 и прошивки H743ZI2. Используй для горячей сборки виртуальной платы, диагностики UGCTL и nanopb TCP, разбора ARM ELF и SWD, телеметрии суперцикла и FreeRTOS, осциллографа и сравнения сеансов, экспериментов БУ и панели ИИ.
+description: Разработка и проверка H7 Studio на Rust/egui для NUCLEO-H743ZI2 и прошивки H743ZI2 (C app/ и Rust-прототипы rust/superloop, rust/async). Используй для горячей сборки виртуальной платы, диагностики UGCTL и nanopb TCP, разбора ARM ELF и SWD, телеметрии суперцикла и FreeRTOS, осциллографа и сравнения сеансов, экспериментов БУ и панели ИИ.
 ---
 
 # H7 Studio
@@ -18,6 +18,7 @@ description: Разработка и проверка H7 Studio на Rust/egui �
 - Перед шагами проверь модель чипа, подключение, совпадение Flash и актуальность ELF. Порт GDB должен быть свободен. Учитывай возможный сброс сторожем при остановке. Для анализа без платы используй fixture, никогда не прошивай его. Маршрут запуска по символам статический. Снятый VTOR может отличаться от адреса секции в ELF.
 - Для измерений различай три источника. `vboard::timings` измеряет исполнение на ПК. `tools/diagnostics/README.md` описывает необязательный снимок SWD g_h7_diag. Справочник `src/core/h743.rs` содержит проектные оценки. При отсутствии валидного снимка не приписывай плате режим RTOS, загрузку CPU или остаток стека. Учитывай D-cache, единицы и недоступные значения. Обслуживание IWDG не является перезапуском.
 - `src/core/session.rs`, `core/scope.rs`, `views/scope.rs` связывают опрос, scope.jsonl и осциллограф. Для сравнения A/B учитывай время от первого замера, частоту наблюдения и пропуски. Повторное проигрывание не должно посылать команды плате. Проверяй ошибки CRC, курсоры, временной интервал CSV и разделение каналов.
+- Вид прошивки — `core/firmware.rs` (`Kind`: C, RustSuperloop, RustAsync), выбор в `Config::kind()` и `H7_FW_KIND`. Всё, что зависит от вида, спрашивай у `Kind` (`has_exchange`, `default_elf`, `main_file`, `crate_dir`), а не по путям. У Rust нет обмена nanopb-TCP: не подключайся, показывай `views::no_exchange`. Rust-ELF: `.vector_table`, `Reset`, имена через `elf::demangle`, внешние исходники абсолютными путями (`elf::is_external`). `g_h7_diag.mode` 2/3 разбирает `diag::Mode`; при 3 `net_us` — опоздание шага 10 мс. Лог C и Rust разбирает `core/fwlog.rs`. Rust-виртуальная плата — `vboard/rust/lib.rs` + `<прошивка>/rust/ugctl-core`, сборка `vboard::rebuild_live_rust` через cargo; ABI менять только вместе с `vboard/vboard.h`. Файлы `widgets.rs`, `theme.rs`, `fmt.rs`, `core/openocd.rs` только для чтения (общие с Pill Studio).
 - Помощник в `views/assistant.rs` получает редактируемый снимок. Не включай в него секреты и не исполняй ответы модели. Отправка запроса и запись на физическое оборудование остаются отдельными действиями пользователя.
 
 ## Проверка
@@ -25,6 +26,8 @@ description: Разработка и проверка H7 Studio на Rust/egui �
 Из корня H7-Studio выполни `sh .agents/skills/h7-studio/scripts/verify.sh`. Из каталога копии AI можно вызвать `sh scripts/verify.sh /путь/к/H7-Studio`. Нужны Rust, C-компилятор, Arm GNU Toolchain и исходники H743ZI2. На Windows для этого сценария используй Git Bash и настроенный toolchain. Убедись, что виртуальная плата действительно собрана. При пропуске теста укажи причину.
 
 Для изменений UI запусти release-бинарник с APP_SHOTS, указывающим на отдельный временный каталог, и просмотри затронутые экраны. Обход использует виртуальную плату и локальные порты. Тестовые снимки не храни в репозитории. Упаковка описана в BUILD.md.
+
+Для Rust: `rustup target add thumbv7em-none-eabihf`, `sh tests/rust_elf/build.sh`, сборка `rust/superloop` и `rust/async` в прошивке, затем `H7_FW_DIR=<прошивка> cargo test -- --include-ignored`. В прошивке `cargo test --target <host-triple>` в `rust/ugctl-core` и `rust/h7-diag` (у `rust/.cargo/config.toml` target по умолчанию — thumbv7em).
 
 Проверь diff в каждом изменённом репозитории. В ROADMAP.md раздели проверенное на компьютере и то, что ещё требует H743. Не объявляй проверенными SWD, PVD или FreeRTOS на физическом контроллере по результатам имитации.
 

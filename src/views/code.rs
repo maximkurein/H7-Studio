@@ -4,6 +4,7 @@
 
 use crate::app::{Act, Shared};
 use crate::core::editor;
+use crate::core::firmware::Kind;
 use crate::theme::mix;
 use crate::widgets::*;
 use crate::worker::Job;
@@ -24,6 +25,8 @@ pub struct St {
     auto: bool,
     poll: Option<std::time::Instant>,
     pending: bool,
+    /// Вид прошивки, для которого собран список файлов.
+    kind: Kind,
 }
 
 impl St {
@@ -50,7 +53,7 @@ impl St {
             self.pending = false;
             return;
         };
-        let stamp = editor::latest_app_mtime(&root);
+        let stamp = editor::src_mtime(&root, &sh.cfg);
         if stamp != self.disk_mtime {
             self.disk_mtime = stamp;
             self.pending = stamp.is_some();
@@ -87,11 +90,13 @@ impl St {
             for e in entries {
                 let p = e.path();
                 if p.is_dir() {
-                    walk(base, &p, out);
+                    if e.file_name() != "target" {
+                        walk(base, &p, out);
+                    }
                 } else if p
                     .extension()
                     .and_then(|s| s.to_str())
-                    .is_some_and(|x| matches!(x, "c" | "h" | "proto" | "options"))
+                    .is_some_and(|x| matches!(x, "c" | "h" | "rs" | "toml" | "x" | "proto" | "options"))
                 {
                     if let Ok(rel) = p.strip_prefix(base) {
                         out.push(rel.to_string_lossy().replace('\\', "/"));
@@ -99,7 +104,18 @@ impl St {
                 }
             }
         }
-        walk(root, &root.join("app"), &mut self.files);
+        if let Some(variant) = self.kind.crate_dir() {
+            for dir in [variant.as_str(), "rust/ugctl-core", "rust/h7-diag"] {
+                walk(root, &root.join(dir), &mut self.files);
+            }
+            for extra in ["rust/README.md", "rust/.cargo/config.toml"] {
+                if root.join(extra).is_file() {
+                    self.files.push(extra.to_string());
+                }
+            }
+        } else {
+            walk(root, &root.join("app"), &mut self.files);
+        }
         for extra in [
             "version.json",
             "tools/main_template_freertos.c",
@@ -113,7 +129,9 @@ impl St {
         }
         self.root = Some(root.to_path_buf());
         if self.selected.is_none() {
-            if let Some(first) = self.files.iter().find(|f| f.ends_with("dispatch.c")).or_else(|| self.files.first()) {
+            let main = self.kind.main_file();
+            let first = self.files.iter().find(|f| f.ends_with("dispatch.c") || *f == main).or_else(|| self.files.first());
+            if let Some(first) = first {
                 let f = first.clone();
                 self.selected = Some(f.clone());
                 self.load_file(root, &f);
@@ -156,15 +174,17 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         return;
     };
 
-    if st.root.as_deref() != Some(root.as_path()) {
+    if st.root.as_deref() != Some(root.as_path()) || st.kind != sh.cfg.kind() {
+        st.kind = sh.cfg.kind();
+        st.selected = None;
         st.scan(&root);
-        st.disk_mtime = editor::latest_app_mtime(&root);
+        st.disk_mtime = editor::src_mtime(&root, &sh.cfg);
         st.auto = false;
         st.pending = false;
     }
     if !st.auto && st.poll.is_none_or(|t| t.elapsed().as_millis() >= 500) {
         st.poll = Some(std::time::Instant::now());
-        let stamp = editor::latest_app_mtime(&root);
+        let stamp = editor::src_mtime(&root, &sh.cfg);
         if stamp != st.disk_mtime {
             st.disk_mtime = stamp;
             st.scan(&root);
@@ -198,8 +218,8 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             if ui
                 .add_enabled(sh.st.busy.is_none(), btn)
                 .on_hover_text(
-                    "Перекомпилировать app/*.c в динамическую библиотеку и горячо подменить виртуальную плату \
-                     без перезапуска H7 Studio и без разрыва связи с UGCTL Server Node.",
+                    "Собрать виртуальную плату в динамическую библиотеку (C: app/*.c через cc, Rust: rust/ugctl-core \
+                     через cargo) и горячо подменить её без перезапуска H7 Studio и без разрыва связи с UGCTL Server Node.",
                 )
                 .clicked()
             {
@@ -222,7 +242,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                 .on_disabled_hover_text("Нужна активная виртуальная плата")
                 .changed() {
                 st.pending = false;
-                st.disk_mtime = editor::latest_app_mtime(&root);
+                st.disk_mtime = editor::src_mtime(&root, &sh.cfg);
             }
             if ui.add_enabled(connected && sh.st.busy.is_none(), egui::Button::new("Собрать и проверить")).clicked() {
                 st.pending = false;
