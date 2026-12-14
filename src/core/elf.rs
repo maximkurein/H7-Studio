@@ -371,8 +371,9 @@ mod tests {
         assert_eq!(demangle("Reset"), "Reset");
         let here = std::env::current_dir().unwrap().join("src/core/elf.rs");
         let abs = here.to_string_lossy().to_string();
+        let abs_norm = abs.replace('\\', "/");
         assert_eq!(locate(Path::new("."), &abs).as_deref(), Some("src/core/elf.rs"));
-        assert_eq!(locate(Path::new("src/views"), &abs).as_deref(), Some(abs.as_str()), "вне корня — внешний");
+        assert_eq!(locate(Path::new("src/views"), &abs).as_deref(), Some(abs_norm.as_str()), "вне корня — внешний");
         assert!(is_external(&abs) && !is_external("app/common/crc16.c"));
         assert_eq!(external("/rustc/0000/library/core/src/does_not_exist.rs"), None);
         assert_eq!(external("/tmp/x.c"), None);
