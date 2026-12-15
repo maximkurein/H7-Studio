@@ -30,12 +30,13 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         ui,
         &p,
         "Связь",
-        "Плата — по Ethernet (nanopb-TCP), лог — по ST-Link VCP (USART3), отладка — по SWD. Без железа — виртуальная плата на коде прошивки. UGCTL подключается к студии вместо UGCTL Server Node.",
+        "Команды к C-плате — по Ethernet (nanopb-TCP), лог — по ST-Link VCP (USART3), отладка — по SWD. Выбор профиля не меняет прошивку на плате. Для UGCTL можно включить мост.",
     );
     card(ui, &p, "", |ui| {
+        route(ui, sh);
         pipeline(ui, sh, &mut st.sel);
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if primary(ui, &p, "⌕ Найти плату")
                 .on_hover_text("Опросить адреса БУ, БЗ и UNDEFINED сразу и подключиться к ответившей")
                 .clicked()
@@ -82,15 +83,37 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     }
 }
 
+/// Выбор проекта не подтверждает, что именно эта прошивка сейчас на плате.
+fn route(ui: &mut egui::Ui, sh: &Shared) {
+    let kind = sh.cfg.kind();
+    ui.horizontal_wrapped(|ui| {
+        ui.strong(format!("Профиль: {}", kind.label()));
+        ui.label(if kind.is_rust() {
+            "Прототип без TCP. Для лога используйте USART3 / VCP."
+        } else {
+            "К плате: nanopb-TCP по Ethernet. Плата не принимает gRPC."
+        });
+        if ui.link("Как работает Nano?").clicked() {
+            sh.act(Act::Go(View::Proto));
+        }
+    });
+}
+
 /// Схема связи: три узла и два канала. Узлы кликабельны.
 fn pipeline(ui: &mut egui::Ui, sh: &Shared, sel: &mut Sel) {
     let p = sh.pal;
     let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 118.0), Sense::hover());
-    let nw = (w * 0.24).clamp(150.0, 260.0);
-    let gap = (w - 3.0 * nw) / 2.0;
-    let node =
-        |i: usize| egui::Rect::from_min_size(rect.min + egui::vec2(i as f32 * (nw + gap), 10.0), egui::vec2(nw, 96.0));
+    let bridge = sh.st.bridge.is_some();
+    let prototype = sh.cfg.kind().is_rust() && !sh.connected() && sh.st.reconnect.is_none();
+    let upstream = if bridge {
+        "gRPC"
+    } else if sh.st.bridge_err.is_some() {
+        "ошибка"
+    } else {
+        "мост выкл."
+    };
+    let downstream = if prototype { "без TCP" } else { "nanopb-TCP" };
+    let compact = w < 740.0;
 
     // состояние узлов
     let (ug_c, ug_1, ug_2) = match (&sh.st.bridge, &sh.st.bridge_err) {
@@ -116,7 +139,9 @@ fn pipeline(ui: &mut egui::Ui, sh: &Shared, sel: &mut Sel) {
         _ => (p.muted, "мост выключен".into(), "щёлкните, чтобы включить".into()),
     };
     let allowed = sh.write_allowed();
-    let st_1 = if !sh.connected() {
+    let st_1 = if prototype {
+        "профиль без TCP".to_string()
+    } else if !sh.connected() {
         "нет платы".to_string()
     } else if allowed {
         "запись открыта".into()
@@ -139,6 +164,7 @@ fn pipeline(ui: &mut egui::Ui, sh: &Shared, sel: &mut Sel) {
             sh.st.status.as_ref().map(|s| s.status_message.clone()).unwrap_or_default(),
         ),
         (None, _) if sh.st.reconnect.is_some() => (p.warn, "Плата".into(), "переподключаюсь…".into(), String::new()),
+        (None, _) if prototype => (p.muted, "Плата".into(), "TCP не предусмотрен".into(), "Лог: USART3 / VCP".into()),
         (None, _) => (
             if sh.st.net_hint.is_some() || sh.st.status_err.is_some() { p.err } else { p.muted },
             "Плата".into(),
@@ -147,7 +173,38 @@ fn pipeline(ui: &mut egui::Ui, sh: &Shared, sel: &mut Sel) {
         ),
     };
 
-    // каналы
+    if compact {
+        for (s, name, l1, l2) in [
+            (Sel::Ugctl, "UGCTL", &ug_1, &ug_2),
+            (Sel::Studio, "H7 Studio", &st_1, &st_2),
+            (Sel::Board, bd_t.as_str(), &bd_1, &bd_2),
+        ] {
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(sel, s, name);
+                ui.label(l1.as_str());
+                ui.label(l2.as_str());
+            });
+            match s {
+                Sel::Ugctl => {
+                    ui.small(if bridge { "↓ gRPC" } else { upstream });
+                }
+                Sel::Studio => {
+                    ui.small(if sh.connected() {
+                        format!("↓ {downstream} · {:.1} мс", sh.st.link_q.last_ms)
+                    } else {
+                        downstream.to_owned()
+                    });
+                }
+                Sel::Board => {}
+            }
+        }
+        return;
+    }
+    let nw = (w * 0.24).clamp(150.0, 260.0);
+    let gap = (w - 3.0 * nw) / 2.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 118.0), Sense::hover());
+    let node =
+        |i: usize| egui::Rect::from_min_size(rect.min + egui::vec2(i as f32 * (nw + gap), 10.0), egui::vec2(nw, 96.0));
     let painter = ui.painter_at(rect);
     let t = ui.input(|i| i.time) as f32;
     let link = |a: egui::Rect, b: egui::Rect, c: Color32, live: bool, label: &str| {
@@ -165,11 +222,13 @@ fn pipeline(ui: &mut egui::Ui, sh: &Shared, sel: &mut Sel) {
                 x += 11.0;
             }
         }
-        painter.add(egui::Shape::convex_polygon(
-            vec![egui::pos2(x1 + 6.0, y), egui::pos2(x1 - 3.0, y - 5.0), egui::pos2(x1 - 3.0, y + 5.0)],
-            if live { c } else { p.line2 },
-            Stroke::NONE,
-        ));
+        if live {
+            painter.add(egui::Shape::convex_polygon(
+                vec![egui::pos2(x1 + 6.0, y), egui::pos2(x1 - 3.0, y - 5.0), egui::pos2(x1 - 3.0, y + 5.0)],
+                c,
+                Stroke::NONE,
+            ));
+        }
         painter.text(
             egui::pos2((x0 + x1) / 2.0, y - 12.0),
             egui::Align2::CENTER_BOTTOM,
@@ -179,15 +238,18 @@ fn pipeline(ui: &mut egui::Ui, sh: &Shared, sel: &mut Sel) {
         );
     };
     let ms = sh.st.link_q.last_ms;
-    link(node(0), node(1), ug_c, sh.st.bridge.is_some(), "gRPC");
-    link(
-        node(1),
-        node(2),
-        bd_c,
-        sh.st.link.is_some(),
-        &if sh.st.link.is_some() { format!("nanopb-TCP · {ms:.1} мс") } else { "nanopb-TCP".into() },
-    );
-    if sh.st.link.is_some() || sh.st.bridge.is_some() {
+    link(node(0), node(1), ug_c, bridge, upstream);
+    link(node(1), node(2), bd_c, sh.st.link.is_some(), downstream);
+    if sh.connected() {
+        painter.text(
+            egui::pos2((node(1).right() + node(2).left()) / 2.0, node(1).center().y + 10.0),
+            egui::Align2::CENTER_TOP,
+            format!("{ms:.1} мс"),
+            egui::FontId::proportional(11.5),
+            p.muted,
+        );
+    }
+    if sh.connected() || bridge {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
     }
 
@@ -213,6 +275,7 @@ fn pipeline(ui: &mut egui::Ui, sh: &Shared, sel: &mut Sel) {
     ];
     for (i, (s, name, c, l1, l2, tip)) in nodes.into_iter().enumerate() {
         let r = node(i);
+        let painter = ui.painter_at(r);
         let resp = ui
             .interact(r, ui.id().with(("pipe", i)), Sense::click())
             .on_hover_text(tip)
@@ -308,7 +371,11 @@ fn board_panel(ui: &mut egui::Ui, sh: &Shared) {
     ui.columns(2, |c| {
         card(&mut c[0], &p, "Плата сейчас", |ui| {
             let Some(s) = &sh.st.status else {
-                let msg = sh.st.status_err.clone().unwrap_or_else(|| "не подключена".into());
+                let msg = if sh.cfg.kind().is_rust() && !sh.connected() && sh.st.reconnect.is_none() {
+                    "Профиль без TCP".into()
+                } else {
+                    sh.st.status_err.clone().unwrap_or_else(|| "не подключена".into())
+                };
                 ui.label(RichText::new(msg).color(p.muted));
                 return;
             };
