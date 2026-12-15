@@ -54,6 +54,8 @@ impl Default for OcdConfig {
             args = vec![
                 "-s".into(),
                 scripts.to_string_lossy().into_owned(),
+                "-c".into(),
+                "set AP_NUM 0".into(),
                 "-f".into(),
                 "interface/stlink-dap.cfg".into(),
                 "-c".into(),
@@ -79,11 +81,21 @@ impl OcdConfig {
         c
     }
 
-    /// Saved installs still have the HLA defaults. Those cannot start CubeIDE OpenOCD.
+    /// Saved installs still have the HLA defaults (or CubeIDE args without `AP_NUM`).
+    /// Those cannot start CubeIDE OpenOCD on STM32H7.
     pub fn for_this_machine(mut self) -> Self {
         let legacy = self.args.iter().map(String::as_str).eq(LEGACY_ARGS.iter().copied());
         if legacy {
             self.args = OcdConfig::default().args;
+        } else if self.args.iter().any(|a| a.ends_with("st_scripts"))
+            && self.args.windows(2).any(|pair| pair[0] == "-f" && pair[1] == "target/stm32h7x.cfg")
+            && !self.args.iter().any(|a| a.contains("AP_NUM"))
+        {
+            if let Some(pos) =
+                self.args.windows(2).position(|pair| pair[0] == "-f" && pair[1] == "interface/stlink-dap.cfg")
+            {
+                self.args.splice(pos..pos, ["-c".into(), "set AP_NUM 0".into()]);
+            }
         }
         self
     }
@@ -387,11 +399,45 @@ mod tests {
         let fixed = legacy.for_this_machine();
         if cube_scripts().is_some() {
             assert!(fixed.args.iter().any(|a| a.ends_with("st_scripts")));
+            assert!(fixed.args.iter().any(|a| a == "set AP_NUM 0"));
             assert!(fixed.args.iter().any(|a| a == "interface/stlink-dap.cfg"));
             assert!(!fixed.args.iter().any(|a| a.contains("hla_swd")));
         } else {
             assert_eq!(fixed.args, OcdConfig::default().args);
         }
+    }
+
+    #[test]
+    fn migrates_cubeide_ap_num_once() {
+        let args = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let base = args(&["-s", "st_scripts", "-f", "interface/stlink-dap.cfg", "-f", "target/stm32h7x.cfg"]);
+        let cfg = OcdConfig { args: base, ..OcdConfig::default() };
+        let patched = cfg.for_this_machine();
+        let expected = args(&[
+            "-s",
+            "st_scripts",
+            "-c",
+            "set AP_NUM 0",
+            "-f",
+            "interface/stlink-dap.cfg",
+            "-f",
+            "target/stm32h7x.cfg",
+        ]);
+        assert_eq!(patched.args, expected);
+        assert_eq!(patched.for_this_machine().args, expected);
+        let custom = args(&[
+            "-s",
+            "st_scripts",
+            "-c",
+            "set AP_NUM 2",
+            "-f",
+            "interface/stlink-dap.cfg",
+            "-f",
+            "target/stm32h7x.cfg",
+        ]);
+        let other = args(&["-s", "st_scripts", "-f", "interface/stlink-dap.cfg", "-f", "target/stm32f4x.cfg"]);
+        assert_eq!(OcdConfig { args: other.clone(), ..OcdConfig::default() }.for_this_machine().args, other);
+        assert_eq!(OcdConfig { args: custom.clone(), ..OcdConfig::default() }.for_this_machine().args, custom);
     }
 
     #[test]
