@@ -100,9 +100,9 @@ powershell -ExecutionPolicy Bypass -File .\build_windows.ps1 -FwDir "C:\путь
 Скрипт прогоняет `cargo test --locked`, собирает `--release`, упаковывает portable `.zip`, формирует `target\icon.ico` из `assets/icon.png`, вызывает `ISCC.exe` по [`installer.iss`](installer.iss) и считает SHA-256:
 
 ```text
-release\v1.7.0\
-  H7-Studio-v1.7.0-windows-x64-setup.exe   установщик (в %LOCALAPPDATA%\Programs\H7 Studio, без прав администратора)
-  H7-Studio-v1.7.0-windows-x64.zip         та же программа без установки
+release\v1.7.1\
+  H7-Studio-v1.7.1-windows-x64-setup.exe   установщик (в %LOCALAPPDATA%\Programs\H7 Studio, без прав администратора)
+  H7-Studio-v1.7.1-windows-x64.zip         та же программа без установки
   checksum-windows.txt                     контрольные суммы SHA-256
 ```
 
@@ -152,9 +152,9 @@ H7_FW_DIR=~/Project/ProjectSTM/H743ZI2 python3 build_macos.py --universal
 Результат (вместо `arm64` будет `x64` или `universal`):
 
 ```text
-release/v1.7.0/
-  H7-Studio-v1.7.0-macos-arm64.dmg
-  H7-Studio-v1.7.0-macos-arm64.app.zip
+release/v1.7.1/
+  H7-Studio-v1.7.1-macos-arm64.dmg
+  H7-Studio-v1.7.1-macos-arm64.app.zip
   checksum.txt
 ```
 
@@ -237,7 +237,7 @@ cargo clippy --all-targets -- -D warnings
 
 - С найденной прошивкой (`H7_FW_DIR`) выполняются **24 теста**, включая прогон реального кода прошивки по TCP во всех трёх ролях (`BU`, `BZ`, `UNDEFINED`) и мост UGCTL (gRPC → студия → виртуальная плата).
 - Без прошивки (`no_vboard`) тесты виртуальной платы пропускаются.
-- В 1.7.0 всего 51 тест, 3 из них `#[ignore]` (нужны собранные ELF). Rust-плата через cdylib
+- В 1.7.1 всего 52 теста, 3 из них `#[ignore]` (нужны собранные ELF). Rust-плата через cdylib
   (`rust_cdylib_vb_abi`) проверяется, если рядом есть `rust/ugctl-core` (`H7_FW_DIR`
   или `../H743ZI2`), иначе тест пропускается.
 - ELF-тесты с фикстурами:

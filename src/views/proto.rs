@@ -81,9 +81,16 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     h1(
         ui,
         &p,
-        "Протокол (nanoproto)",
+        "Протокол: Nano и gRPC",
         "Справочник device_control.proto и ограничений nanopb (device_control.options): RPC, сообщения, wire-теги, лимиты памяти и исходник.",
     );
+
+    card(ui, &p, "Как работает Nano", |ui| {
+        ui.label("UGCTL → H7 Studio: gRPC, только если включён мост. Сама студия может обращаться к плате без моста.");
+        ui.label("H7 Studio → STM32H7: C-прошивка принимает команды только по nanopb-TCP (Nano) через Ethernet. Схема Protobuf общая, но кадр TCP не является вызовом gRPC.");
+        ui.label("Виртуальная C-плата работает локально. В прототипах Rust TCP пока нет. Выбранный профиль не определяет, что записано во Flash.");
+        ui.label("Отдельные каналы: USART3 / ST-Link VCP для лога, SWD / OpenOCD для отладки.");
+    });
 
     let Some(doc) = st.doc.clone() else { return };
 

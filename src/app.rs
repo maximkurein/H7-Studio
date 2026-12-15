@@ -53,7 +53,7 @@ pub const NAV: &[(View, &str, &str, &str)] = &[
     (View::Mcu, "⊞", "Контроллер", "STM32H743ZIT6: структура, шины, такты, выводы"),
     (View::Memory, "▤", "Память и векторы", "Flash/RAM/D2 ETH DMA/MPU и таблица NVIC"),
     (View::Rtos, "⟳", "Исполнение", "задачи, стеки, куча, сторож, поток данных"),
-    (View::Proto, "§", "Протокол (proto)", "справочник device_control.proto, wire-теги и лимиты nanopb"),
+    (View::Proto, "§", "Протокол (Nano)", "справочник device_control.proto, wire-теги и лимиты nanopb"),
     (View::Code, "⌘", "Код и сборка", "исходники app/, запуск редактора и горячая пересборка"),
     (View::Log, "☰", "Лог платы", "текстовый лог прошивки USART3"),
     (View::Settings, "⚒", "Настройки", "адреса, порты, OpenOCD, редактор, прошивка"),
@@ -649,5 +649,65 @@ impl eframe::App for App {
         if self.shots.is_none() {
             self.sh.cfg.save();
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn nano_route_overview_and_protocol() {
+    use egui::{Event, Modifiers, PointerButton};
+    for (profile, width, bridge) in
+        [("c", 1080.0, true), ("rust-async", 580.0, false), ("rust-superloop", 940.0, false)]
+    {
+        let mut sh = Shared {
+            st: State::default(),
+            ports: Vec::new(),
+            cfg: Config { fw_kind: profile.into(), ..Config::default() },
+            pal: Pal::get(bridge),
+            view: View::Overview,
+            armed_link: None,
+            acts: RefCell::default(),
+        };
+        sh.st.bridge = bridge.then(|| "test".into());
+        let ctx = egui::Context::default();
+        let mut vs = ViewState::default();
+        let mut frame = |events, protocol| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1200.0))),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if protocol {
+                        views::proto::show(ui, &sh, &mut vs.proto);
+                    } else {
+                        views::overview::show(ui, &sh, &mut vs.overview);
+                    }
+                });
+            });
+            output
+                .shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        frame(vec![], false);
+        let texts = frame(vec![], false);
+        assert_eq!(texts.iter().any(|(s, _)| s == "gRPC"), bridge);
+        let expected = if profile == "c" { "К плате: nanopb-TCP" } else { "TCP не предусмотрен" };
+        assert!(texts.iter().any(|(s, _)| s.contains(expected)));
+        let pos = texts.iter().find(|(s, _)| s == "Как работает Nano?").unwrap().1;
+        frame(vec![Event::PointerMoved(pos)], false);
+        for pressed in [true, false] {
+            let click =
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            frame(vec![Event::PointerMoved(pos), click], false);
+        }
+        assert!(sh.acts.borrow().iter().any(|a| matches!(a, Act::Go(View::Proto))), "{profile} {pos:?}");
+        assert!(frame(vec![], true).iter().any(|(s, _)| s.contains("Как работает Nano")));
     }
 }
