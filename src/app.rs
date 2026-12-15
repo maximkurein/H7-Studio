@@ -695,17 +695,19 @@ fn nano_route_overview_and_protocol() {
                 })
                 .collect::<Vec<_>>()
         };
+        frame(vec![], false);
         let texts = frame(vec![], false);
         assert_eq!(texts.iter().any(|(s, _)| s == "gRPC"), bridge);
         let expected = if profile == "c" { "К плате: nanopb-TCP" } else { "TCP не предусмотрен" };
         assert!(texts.iter().any(|(s, _)| s.contains(expected)));
         let pos = texts.iter().find(|(s, _)| s == "Как работает Nano?").unwrap().1;
+        frame(vec![Event::PointerMoved(pos)], false);
         for pressed in [true, false] {
             let click =
                 Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
             frame(vec![Event::PointerMoved(pos), click], false);
         }
-        assert!(sh.acts.borrow().iter().any(|a| matches!(a, Act::Go(View::Proto))));
+        assert!(sh.acts.borrow().iter().any(|a| matches!(a, Act::Go(View::Proto))), "{profile} {pos:?}");
         assert!(frame(vec![], true).iter().any(|(s, _)| s.contains("Как работает Nano")));
     }
 }

@@ -93,10 +93,10 @@ fn route(ui: &mut egui::Ui, sh: &Shared) {
         } else {
             "К плате: nanopb-TCP по Ethernet. Плата не принимает gRPC."
         });
-        if ui.link("Как работает Nano?").clicked() {
-            sh.act(Act::Go(View::Proto));
-        }
     });
+    if ui.link("Как работает Nano?").clicked() {
+        sh.act(Act::Go(View::Proto));
+    }
 }
 
 /// Схема связи: три узла и два канала. Узлы кликабельны.
