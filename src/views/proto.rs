@@ -61,6 +61,11 @@ impl St {
         }
     }
 
+    /// Путь к файлу схемы в той папке, из которой она прочитана (у учебной платы — папка H743).
+    fn file(&self, rel: &str) -> Option<String> {
+        self.loaded_fw.as_ref().map(|d| d.join(rel).to_string_lossy().into_owned())
+    }
+
     pub fn select_message(&mut self, name: &str) {
         self.tab = Tab::Structure;
         self.sel = Sel::Message(name.to_string());
@@ -75,7 +80,17 @@ impl St {
 
 pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     let p = sh.pal;
-    let fw_dir = editor::resolve_fw_dir(&sh.cfg);
+    // Схема обмена есть только у проекта БУ/БЗ (H743). У учебной платы её нет: берём папку
+    // прошивки H743 из её настроек, а если её нет на этом компьютере — снимок из сборки.
+    let own = editor::resolve_fw_dir(&sh.cfg);
+    let project = sh.cfg.profile().project;
+    let fw_dir = if project {
+        own
+    } else {
+        let h743 = crate::core::boards::BoardId::H743;
+        let manual = sh.cfg.other_boards.get(&h743).map(|b| b.fw_dir.clone()).unwrap_or_default();
+        editor::select_fw_dir_for(h743, &manual).filter(|d| d.join(PROTO_REL).is_file())
+    };
     st.ensure_loaded(fw_dir.as_deref());
 
     h1(
@@ -92,6 +107,19 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         ui.label("Отдельные каналы: USART3 / ST-Link VCP для лога, SWD / OpenOCD для отладки.");
     });
 
+    if !project {
+        hint(
+            ui,
+            &p,
+            &format!(
+                "У {} обмена Nano и gRPC нет: учебная прошивка общается только логом по USART3 (VCP) и по SWD. \
+                 Ниже — схема основной платы NUCLEO-H743ZI2 для справки{}.",
+                sh.cfg.profile().board,
+                if fw_dir.is_some() { ", из её папки прошивки" } else { "" }
+            ),
+        );
+    }
+
     let Some(doc) = st.doc.clone() else { return };
 
     // Верхняя строка: источник, статистика, действия
@@ -103,7 +131,12 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             }
             SourceKind::Embedded => {
                 badge(ui, &p, "встроенный снимок", p.accent);
-                ui.label(RichText::new("папка прошивки не найдена — показана копия из сборки").small().color(p.muted));
+                let why = if project {
+                    "папка прошивки не найдена — показана копия из сборки"
+                } else {
+                    "папки прошивки H743 на этом компьютере нет — показана копия из сборки"
+                };
+                ui.label(RichText::new(why).small().color(p.muted));
             }
             SourceKind::Missing => {
                 badge(ui, &p, "proto не найден", p.err);
@@ -132,13 +165,15 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         {
             st.doc = Some(ProtoDoc::load(fw_dir.as_deref()));
         }
-        if fw_dir.is_some() {
+        if let Some(dir) = &fw_dir {
+            // абсолютный путь: у учебной платы файл лежит в папке H743, а не в своей
+            let path = |rel: &str| dir.join(rel).to_string_lossy().into_owned();
             if ui.button("Открыть .proto в редакторе").clicked() {
                 let anchor = st.focus_line.map(|n| n.to_string());
-                sh.act(Act::OpenEditor(PROTO_REL.into(), anchor));
+                sh.act(Act::OpenEditor(path(PROTO_REL), anchor));
             }
             if ui.button("Открыть .options в редакторе").clicked() {
-                sh.act(Act::OpenEditor(OPTIONS_REL.into(), None));
+                sh.act(Act::OpenEditor(path(OPTIONS_REL), None));
             }
         }
     });
@@ -311,8 +346,8 @@ fn show_service_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, s: &ServiceDef
             if ui.small_button("Исходник").clicked() {
                 st.jump_to_source(s.line);
             }
-            if ui.small_button("Открыть в редакторе").clicked() {
-                sh.act(Act::OpenEditor(PROTO_REL.into(), Some(s.line.to_string())));
+            if let Some(f) = st.file(PROTO_REL).filter(|_| ui.small_button("Открыть в редакторе").clicked()) {
+                sh.act(Act::OpenEditor(f, Some(s.line.to_string())));
             }
         });
         if !s.comment.is_empty() {
@@ -373,8 +408,8 @@ fn show_message_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, doc: &ProtoDoc
             if ui.small_button("Показать в исходнике").clicked() {
                 st.jump_to_source(m.line);
             }
-            if ui.small_button("Открыть в редакторе").clicked() {
-                sh.act(Act::OpenEditor(PROTO_REL.into(), Some(m.line.to_string())));
+            if let Some(f) = st.file(PROTO_REL).filter(|_| ui.small_button("Открыть в редакторе").clicked()) {
+                sh.act(Act::OpenEditor(f, Some(m.line.to_string())));
             }
         });
         if !m.comment.is_empty() {
@@ -474,8 +509,8 @@ fn show_enum_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, e: &EnumDef) {
             if ui.small_button("Показать в исходнике").clicked() {
                 st.jump_to_source(e.line);
             }
-            if ui.small_button("Открыть в редакторе").clicked() {
-                sh.act(Act::OpenEditor(PROTO_REL.into(), Some(e.line.to_string())));
+            if let Some(f) = st.file(PROTO_REL).filter(|_| ui.small_button("Открыть в редакторе").clicked()) {
+                sh.act(Act::OpenEditor(f, Some(e.line.to_string())));
             }
         });
         if !e.comment.is_empty() {
@@ -553,8 +588,8 @@ fn show_options(ui: &mut egui::Ui, sh: &Shared, st: &mut St, doc: &ProtoDoc) {
             if ui.small_button("Копировать").clicked() {
                 ui.ctx().copy_text(doc.raw_options.clone());
             }
-            if ui.small_button("Открыть в редакторе").clicked() {
-                sh.act(Act::OpenEditor(OPTIONS_REL.into(), None));
+            if let Some(f) = st.file(OPTIONS_REL).filter(|_| ui.small_button("Открыть в редакторе").clicked()) {
+                sh.act(Act::OpenEditor(f, None));
             }
         });
         ui.add_space(4.0);
@@ -594,8 +629,8 @@ fn show_source(ui: &mut egui::Ui, sh: &Shared, st: &mut St, doc: &ProtoDoc) {
             if ui.small_button("Копировать .proto").clicked() {
                 ui.ctx().copy_text(doc.raw_proto.clone());
             }
-            if ui.small_button("Открыть в редакторе").clicked() {
-                sh.act(Act::OpenEditor(PROTO_REL.into(), st.focus_line.map(|n| n.to_string())));
+            if let Some(f) = st.file(PROTO_REL).filter(|_| ui.small_button("Открыть в редакторе").clicked()) {
+                sh.act(Act::OpenEditor(f, st.focus_line.map(|n| n.to_string())));
             }
         });
 
@@ -719,6 +754,10 @@ fn show_framing(ui: &mut egui::Ui, sh: &Shared, _doc: &ProtoDoc) {
                 ui.label(RichText::new(rel).monospace().color(p.fg));
                 ui.label(RichText::new(desc).small().color(p.fg2));
                 ui.horizontal(|ui| {
+                    // у учебной платы этих файлов нет: проект БУ/БЗ только у H743
+                    if !sh.cfg.profile().project {
+                        return;
+                    }
                     if ui.small_button("Код").clicked() {
                         sh.act(Act::OpenCode(rel.into(), None));
                     }

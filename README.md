@@ -1,7 +1,7 @@
 # H7 Studio
 
 Настольная студия для платы контроллера БУ/БЗ на **NUCLEO-H743ZI2** (STM32H743ZIT6),
-в том же духе, что Pill Studio и TL Studio. Rust + egui, один бинарник, macOS и Windows. Версия **1.12.0**.
+в том же духе, что Pill Studio и TL Studio. Rust + egui, один бинарник, macOS и Windows. Версия **1.12.1**.
 
 Две платы, как Blue Pill и Black Pill в Pill Studio (переключатель в шапке и в «Настройках»):
 
