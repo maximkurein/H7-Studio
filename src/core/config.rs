@@ -32,8 +32,15 @@ pub struct Config {
     pub elf_path: String,
     /// Путь к редактору Zed (пусто = автопоиск `zed` / `zed.exe`).
     pub zed_exe: String,
+    /// Старый выбор «Zed / Cursor»; новый — `editor_kind`.
     pub use_cursor: bool,
     pub cursor_exe: String,
+    /// Редактор для «Открыть в …»: авто, Zed, VS Code, Cursor, TextEdit / Блокнот, своя команда.
+    pub editor_kind: super::editors::EditorKind,
+    /// Своя команда с `{file}` и `{line}` (для `editor_kind = custom`).
+    pub editor_cmd: String,
+    /// Показывать экран «Подлинность ПО» (подписанные пакеты нужны не всегда).
+    pub trust_enabled: bool,
     /// Открывать файл в Zed автоматически при остановке в SWD-отладке.
     pub zed_follow: bool,
     /// Переподключаться к плате сама после обрыва (сброс, перепрошивка, кабель).
@@ -106,6 +113,9 @@ impl Default for Config {
             zed_exe: String::new(),
             use_cursor: false,
             cursor_exe: String::new(),
+            editor_kind: Default::default(),
+            editor_cmd: String::new(),
+            trust_enabled: true,
             zed_follow: false,
             auto_reconnect: true,
             watch: vec![],
@@ -210,6 +220,7 @@ mod tests {
         assert!(c.ocd.args.iter().any(|a| a == "target/stm32h7x.cfg"));
         let old: Config = serde_json::from_str(r#"{"dark":false}"#).unwrap();
         assert!(!old.dark && old.vboard_port == DEFAULT_PORT);
+        assert!(old.trust_enabled, "старый config.json — экран подлинности виден");
         assert_eq!(old.kind(), Kind::parse(env!("H7_FW_KIND")).unwrap(), "старый config.json — вид из сборки");
         let rust: Config = serde_json::from_str(r#"{"fw_kind":"rust-async"}"#).unwrap();
         assert_eq!(rust.kind(), Kind::RustAsync);

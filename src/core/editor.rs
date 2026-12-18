@@ -1,6 +1,8 @@
-//! Поиск папки прошивки, номеров строк в C-исходниках и запуск редактора Zed.
+//! Поиск папки прошивки, номеров строк в исходниках и запуск внешнего редактора
+//! (Zed, VS Code, Cursor, TextEdit / Блокнот или своя команда).
 
 use crate::core::config::Config;
+use crate::core::editors::{self, Editor, EditorKind};
 use crate::core::firmware::{self, Source};
 use crate::core::vboard;
 use std::path::{Path, PathBuf};
@@ -93,38 +95,72 @@ fn find_zed(custom: &str) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-pub fn open_editor(path: &Path, line: Option<usize>, cfg: &Config) -> Result<String, String> {
-    if !cfg.use_cursor {
-        return open_in_zed(path, line, &cfg.zed_exe);
+/// Какой редактор выбран: `kind` из меню «Открыть в другом редакторе» или из настроек.
+/// Старый config.json с `use_cursor` даёт Cursor.
+pub fn chosen(cfg: &Config, kind: Option<EditorKind>) -> Option<Editor> {
+    let kind = match kind.unwrap_or(cfg.editor_kind) {
+        EditorKind::Auto if cfg.use_cursor => EditorKind::Cursor,
+        k => k,
+    };
+    let custom = |exe: &str, k| {
+        let exe = exe.trim();
+        (!exe.is_empty()).then(|| Editor { kind: k, exe: crate::core::config::find_tool(exe).to_string_lossy().into_owned(), template: String::new() })
+    };
+    match kind {
+        EditorKind::Zed => find_zed(&cfg.zed_exe).map(|p| Editor { kind, exe: p.to_string_lossy().into_owned(), template: String::new() }),
+        EditorKind::Cursor => custom(&cfg.cursor_exe, kind).or_else(|| editors::resolve(kind, "")),
+        EditorKind::Auto => {
+            let zed = find_zed(&cfg.zed_exe).map(|p| Editor { kind: EditorKind::Zed, exe: p.to_string_lossy().into_owned(), template: String::new() });
+            zed.or_else(|| editors::resolve(EditorKind::Auto, ""))
+        }
+        k => editors::resolve(k, &cfg.editor_cmd),
     }
+}
+
+/// Название редактора для кнопок: «Zed», «VS Code» …; `None` — не найден.
+pub fn chosen_name(cfg: &Config) -> Option<&'static str> {
+    chosen(cfg, None).map(|e| e.kind.label())
+}
+
+/// Открыть файл (на строке) или папку в редакторе из настроек.
+pub fn open_editor(path: &Path, line: Option<usize>, cfg: &Config) -> Result<String, String> {
+    open_with(None, path, line, cfg)
+}
+
+/// Открыть в выбранном редакторе; без найденного — Zed, затем системное приложение.
+pub fn open_with(kind: Option<EditorKind>, path: &Path, line: Option<usize>, cfg: &Config) -> Result<String, String> {
     if !path.exists() {
         return Err(format!("Файл не найден: {}", path.display()));
     }
-    let custom = cfg.cursor_exe.trim();
-    let exe = if custom.is_empty() {
-        let mut paths = vec![crate::core::config::find_tool("cursor")];
-        if cfg!(target_os = "macos") {
-            paths.push("/Applications/Cursor.app/Contents/Resources/app/bin/cursor".into());
-            if let Some(home) = dirs::home_dir() {
-                paths.push(home.join("Applications/Cursor.app/Contents/Resources/app/bin/cursor"));
-            }
+    let Some(ed) = chosen(cfg, kind) else {
+        let want = kind.unwrap_or(cfg.editor_kind);
+        if matches!(want, EditorKind::Auto | EditorKind::Zed) {
+            return open_in_zed(path, line, &cfg.zed_exe);
         }
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            paths.push(PathBuf::from(local).join("Programs/cursor/Cursor.exe"));
-        }
-        paths.into_iter().find(|p| p.is_file()).ok_or("Укажите команду Cursor в настройках")?
-    } else {
-        crate::core::config::find_tool(custom)
+        return Err(format!("{} не найден — укажите путь или команду в Настройках", want.label()));
     };
-    let mut cmd = Command::new(exe);
-    if let Some(n) = line.filter(|&n| n > 0) {
-        cmd.arg("-g").arg(format!("{}:{n}", path.display()));
-    } else {
-        cmd.arg(path);
+    let file = path.display().to_string();
+    let (exe, args) = match line.filter(|&n| n > 0 && path.is_file()) {
+        Some(n) => ed.command(&file, n as u32),
+        None => match ed.kind {
+            EditorKind::System if cfg!(target_os = "macos") && path.is_file() => ("open".into(), vec!["-a".into(), "TextEdit".into(), file.clone()]),
+            EditorKind::System if cfg!(target_os = "macos") => ("open".into(), vec![file.clone()]),
+            EditorKind::Custom => ed.command(&file, 1),
+            _ => (ed.exe.clone(), vec![file.clone()]),
+        },
+    };
+    let mut cmd = Command::new(crate::core::config::find_tool(&exe));
+    cmd.args(&args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let mut child = cmd.spawn().map_err(|e| format!("Cursor: {e}"))?;
+    let name = ed.kind.label();
+    let mut child = cmd.spawn().map_err(|e| format!("Не удалось запустить {name} ({exe}): {e}"))?;
     std::thread::spawn(move || child.wait());
-    Ok(format!("Открыто в Cursor: {}", path.display()))
+    let at = line.filter(|_| ed.jumps_to_line()).map(|n| format!(":{n}")).unwrap_or_default();
+    Ok(format!("Открыто в {name}: {file}{at}"))
 }
 
 /// Открыть файл на указанной строке в Zed (без оболочки); без Zed — в системном редакторе.

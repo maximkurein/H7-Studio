@@ -1,9 +1,10 @@
-//! Экран «Код и сборка»: встроенный просмотр исходников прошивки `STM32H743/app/`,
-//! быстрый переход в редактор на нужную строку и горячая пересборка
-//! виртуальной платы без перезапуска H7 Studio.
+//! Экран «Код и сборка»: исходники прошивки `STM32H743/app/` (или `rust/`), правка прямо
+//! здесь или в выбранном редакторе (Zed, VS Code, Cursor, TextEdit, своя команда) — меню по
+//! правой кнопке, — и горячая пересборка виртуальной платы без перезапуска H7 Studio.
 
 use crate::app::{Act, Shared};
 use crate::core::editor;
+use crate::core::editors::EditorKind;
 use crate::core::firmware::Kind;
 use crate::theme::mix;
 use crate::widgets::*;
@@ -27,6 +28,55 @@ pub struct St {
     pending: bool,
     /// Вид прошивки, для которого собран список файлов.
     kind: Kind,
+    /// Правка в студии: текст (концы строк — `\n`), как он лежит на диске, были ли CRLF.
+    draft: Option<String>,
+    saved: String,
+    crlf: bool,
+    place_cursor: bool,
+    /// Сообщение под панелью кода (сохранено, ошибка, «сначала сохраните»).
+    note: Option<(bool, String)>,
+}
+
+/// Что попросили меню или кнопки; выполняется после отрисовки.
+enum Req {
+    /// Открыть в редакторе: выбранном (`None`) или другом.
+    Ext(String, Option<usize>, Option<EditorKind>),
+    EditHere(String, usize),
+    Copy(String),
+    Select(String),
+}
+
+/// Пункты меню правой кнопки для файла `rel` (и строки `line`, если есть).
+fn line_menu(ui: &mut egui::Ui, sh: &Shared, rel: &str, line: Option<usize>, editable: bool, req: &mut Option<Req>) {
+    let name = editor::chosen_name(&sh.cfg).unwrap_or("редакторе");
+    let at = line.map(|n| format!(", строка {n}")).unwrap_or_default();
+    if ui.button(format!("↗ Открыть в {name}{at}")).clicked() {
+        *req = Some(Req::Ext(rel.into(), line, None));
+        ui.close();
+    }
+    ui.menu_button("Открыть в другом редакторе", |ui| {
+        for k in [EditorKind::Zed, EditorKind::VsCode, EditorKind::Cursor, EditorKind::System, EditorKind::Custom] {
+            let found = editor::chosen(&sh.cfg, Some(k)).is_some();
+            let text = match (found, k) {
+                (true, _) => k.label().to_string(),
+                (false, EditorKind::Custom) => "Своя команда — не задана (Настройки)".to_string(),
+                (false, _) => format!("{} — не найден", k.label()),
+            };
+            if ui.add_enabled(found, egui::Button::new(text)).clicked() {
+                *req = Some(Req::Ext(rel.into(), line, Some(k)));
+                ui.close();
+            }
+        }
+    });
+    if editable && ui.button("✎ Править здесь, в студии").clicked() {
+        *req = Some(Req::EditHere(rel.into(), line.unwrap_or(1)));
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("Копировать путь:строку").clicked() {
+        *req = Some(Req::Copy(format!("{rel}{}", line.map(|n| format!(":{n}")).unwrap_or_default())));
+        ui.close();
+    }
 }
 
 impl St {
@@ -64,9 +114,75 @@ impl St {
         }
     }
 
+    fn dirty(&self) -> bool {
+        self.draft.as_ref().is_some_and(|d| *d != self.saved)
+    }
+
+    /// Начать правку выбранного файла в студии, курсор — на строке `line`.
+    fn start_edit(&mut self, root: &Path, line: usize) {
+        let Some(rel) = self.selected.clone() else { return };
+        let read = std::fs::read(root.join(&rel)).map_err(|e| e.to_string()).and_then(|b| {
+            String::from_utf8(b).map_err(|_| "файл не в UTF-8 — править его здесь нельзя".to_string())
+        });
+        match read {
+            Ok(raw) => {
+                self.crlf = raw.contains("\r\n");
+                self.saved = raw.replace("\r\n", "\n");
+                self.draft = Some(self.saved.clone());
+                self.highlight_line = Some(line.max(1));
+                self.place_cursor = true;
+                self.need_scroll = true;
+                self.note = None;
+            }
+            Err(e) => self.note = Some((false, format!("{rel}: {e}"))),
+        }
+    }
+
+    /// Записать правку, сохранив концы строк файла.
+    fn save(&mut self, root: &Path) -> bool {
+        let (Some(rel), Some(draft)) = (self.selected.clone(), self.draft.clone()) else { return false };
+        let out = if self.crlf { draft.replace('\n', "\r\n") } else { draft.clone() };
+        match std::fs::write(root.join(&rel), out) {
+            Ok(()) => {
+                self.saved = draft;
+                self.load_file(root, &rel);
+                self.note = Some((true, format!("Сохранено: {rel}")));
+                true
+            }
+            Err(e) => {
+                self.note = Some((false, format!("Не удалось сохранить {rel}: {e}")));
+                false
+            }
+        }
+    }
+
+    /// Выбрать другой файл; несохранённую правку не теряем.
+    fn select(&mut self, root: &Path, rel: &str) -> bool {
+        if self.selected.as_deref() == Some(rel) {
+            return true;
+        }
+        if self.dirty() {
+            self.note = Some((false, "Сначала сохраните или отмените правку".into()));
+            return false;
+        }
+        self.draft = None;
+        self.selected = Some(rel.to_string());
+        self.highlight_line = None;
+        self.load_file(root, rel);
+        true
+    }
+
     /// Открыть относительный файл и подсветить строку по якорю (или номеру).
     pub fn open_rel(&mut self, fw_dir: Option<&Path>, rel: &str, anchor: Option<&str>) {
-        self.selected = Some(rel.replace('\\', "/"));
+        let rel_norm = rel.replace('\\', "/");
+        if self.dirty() && self.selected.as_deref() != Some(rel_norm.as_str()) {
+            self.note = Some((false, "Сначала сохраните или отмените правку".into()));
+            return;
+        }
+        if self.selected.as_deref() != Some(rel_norm.as_str()) {
+            self.draft = None;
+        }
+        self.selected = Some(rel_norm);
         self.highlight_line = None;
         self.need_scroll = true;
         if let Some(root) = fw_dir {
@@ -147,6 +263,12 @@ impl St {
             Ok(txt) => {
                 self.lines = txt.lines().map(|l| l.replace('\t', "    ")).collect();
                 self.read_err = None;
+                if self.draft.is_some() && !self.dirty() {
+                    // файл поменяли снаружи (в редакторе): правка без изменений следует за диском
+                    self.crlf = txt.contains("\r\n");
+                    self.saved = txt.replace("\r\n", "\n");
+                    self.draft = Some(self.saved.clone());
+                }
             }
             Err(e) => {
                 self.lines.clear();
@@ -159,12 +281,13 @@ impl St {
 pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     let p = sh.pal;
     let fw = editor::resolve_fw_dir(&sh.cfg);
+    let ed_name = editor::chosen_name(&sh.cfg).unwrap_or("редакторе");
 
     h1(
         ui,
         &p,
         "Код прошивки и редактор",
-        "Двойной щелчок по строке открывает её в Cursor или Zed. Сборка обновляет только виртуальную плату.",
+        "Правая кнопка по файлу или строке — меню: открыть в редакторе или править здесь. Двойной щелчок — открыть строку в редакторе. Сборка обновляет только виртуальную плату.",
     );
 
     let Some(root) = fw else {
@@ -177,6 +300,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     if st.root.as_deref() != Some(root.as_path()) || st.kind != sh.cfg.kind() {
         st.kind = sh.cfg.kind();
         st.selected = None;
+        st.draft = None;
         st.scan(&root);
         st.disk_mtime = editor::src_mtime(&root, &sh.cfg);
         st.auto = false;
@@ -191,18 +315,20 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         }
     }
     let dirty = st.disk_mtime.is_some_and(|m| sh.st.vboard_built_mtime > 0 && m > sh.st.vboard_built_mtime);
+    let mut req: Option<Req> = None;
 
     card(ui, &p, "", |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(format!("Прошивка: {}", root.display())).monospace().small().color(p.fg2));
-            let folder = if sh.cfg.use_cursor { "Папка в Cursor" } else { "Папка в Zed" };
-            if ui.button(folder).clicked() {
-                sh.act(Act::OpenDirEditor(root.clone()));
+            ui.label(RichText::new("Открывать в:").color(p.fg2));
+            let mut c = sh.cfg.clone();
+            if super::settings::editor_picker(ui, &p, &mut c) {
+                sh.act(Act::SetEditor(Box::new(c)));
             }
-            if ui.button("⟳ Перечитать файл").clicked() {
-                if let Some(sel) = st.selected.clone() {
-                    st.load_file(&root, &sel);
-                }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("Прошивка: {}", root.display())).monospace().small().color(p.fg2));
+            if ui.button(format!("Папка в {ed_name}")).clicked() {
+                sh.act(Act::OpenDirEditor(root.clone()));
             }
             ui.separator();
             let rebuild_lbl = if dirty {
@@ -237,8 +363,8 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             if !connected && !sh.connected() && ui.add_enabled(sh.st.busy.is_none(), egui::Button::new("Подключить виртуальную плату")).clicked() {
                 sh.connect_virtual();
             }
-            if ui.add_enabled(connected, egui::Checkbox::new(&mut st.auto, "При сохранении собрать и проверить"))
-                .on_hover_text("Следить за app/*.c и *.h на всех экранах. Сборка сбрасывает виртуальную плату, тест переподключает TCP.")
+            if ui.add_enabled(connected, egui::Checkbox::new(&mut st.auto, "Автосборка и проверка при сохранении"))
+                .on_hover_text("Сохранили файл прошивки (здесь или в редакторе) — студия пересоберёт виртуальную плату и прогонит проверки.")
                 .on_disabled_hover_text("Нужна активная виртуальная плата")
                 .changed() {
                 st.pending = false;
@@ -258,6 +384,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                 }
             }
         });
+        hint(ui, &p, "Порядок: 1 · поправить и сохранить (здесь или в редакторе) → 2 · собрать и проверить на виртуальной плате → 3 · закоммитить в git.");
         if !sh.st.builds.is_empty() {
             ui.collapsing(format!("История сборок · {}", sh.st.builds.len()), |ui| {
                 egui::ScrollArea::vertical().id_salt("builds").max_height(155.0).show(ui, |ui| {
@@ -296,8 +423,10 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
 
     ui.add_space(6.0);
 
-    // Основная зона: слева список файлов, справа исходник + кнопка «Открыть в редакторе»
+    // Основная зона: слева список файлов, справа исходник (просмотр или правка)
     let avail_h = ui.available_height().max(320.0);
+    let mut save_and_build = false;
+    let mut save_now = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) && st.draft.is_some();
     ui.horizontal_top(|ui| {
         ui.vertical(|ui| {
             ui.set_width(275.0);
@@ -308,20 +437,19 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                 ui.add_space(4.0);
                 let q = st.filter.trim().to_ascii_lowercase();
                 egui::ScrollArea::vertical().max_height((avail_h - 90.0).max(200.0)).show(ui, |ui| {
-                    let mut clicked_file: Option<String> = None;
                     for f in &st.files {
                         if !q.is_empty() && !f.to_ascii_lowercase().contains(&q) {
                             continue;
                         }
                         let sel = st.selected.as_deref() == Some(f.as_str());
-                        if ui.selectable_label(sel, RichText::new(f).monospace().small()).clicked() {
-                            clicked_file = Some(f.clone());
+                        let r = ui.selectable_label(sel, RichText::new(f).monospace().small());
+                        if r.clicked() {
+                            req = Some(Req::Select(f.clone()));
                         }
-                    }
-                    if let Some(f) = clicked_file {
-                        st.selected = Some(f.clone());
-                        st.highlight_line = None;
-                        st.load_file(&root, &f);
+                        if r.double_clicked() {
+                            req = Some(Req::Ext(f.clone(), None, None));
+                        }
+                        r.context_menu(|ui| line_menu(ui, sh, f, None, false, &mut req));
                     }
                 });
             });
@@ -330,33 +458,67 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         ui.vertical(|ui| {
             let cur_title = st.selected.clone().unwrap_or_else(|| "Выберите файл".into());
             card(ui, &p, "", |ui| {
+                let editing = st.draft.is_some();
+                let is_dirty = st.dirty();
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(&cur_title).monospace().strong().size(13.5).color(p.accent));
                     if let Some(ln) = st.highlight_line {
                         badge(ui, &p, &format!("строка {ln}"), p.clk);
                     }
-                    if let Some(rel) = &st.selected {
-                        if primary(ui, &p, "Открыть в редакторе").clicked() {
-                            let anchor = st.highlight_line.map(|n| n.to_string());
-                            sh.act(Act::OpenEditor(rel.clone(), anchor));
+                    if let Some(rel) = st.selected.clone() {
+                        if primary(ui, &p, &format!("↗ Открыть в {ed_name}")).clicked() {
+                            req = Some(Req::Ext(rel.clone(), st.highlight_line, None));
                         }
-                        if ui.button("Обновить").clicked() {
-                            let r = rel.clone();
-                            st.load_file(&root, &r);
+                        if !editing {
+                            if ui.button("✎ Править здесь").on_hover_text("Правка прямо в студии; ⌘S / Ctrl+S — сохранить").clicked() {
+                                req = Some(Req::EditHere(rel.clone(), st.highlight_line.unwrap_or(1)));
+                            }
+                            if ui.button("Обновить").clicked() {
+                                st.load_file(&root, &rel);
+                            }
+                        } else {
+                            if ui.add_enabled(is_dirty, egui::Button::new("💾 Сохранить")).on_hover_text("⌘S / Ctrl+S").clicked() {
+                                save_now = true;
+                            }
+                            let connected = sh.st.virtual_connected();
+                            let what = if connected { "💾 Сохранить, собрать и проверить" } else { "💾 Сохранить и пересобрать" };
+                            if ui.add_enabled(sh.st.busy.is_none(), egui::Button::new(what))
+                                .on_hover_text("Сохранить и обновить виртуальную плату (с проверками, если она подключена)")
+                                .clicked()
+                            {
+                                save_now = true;
+                                save_and_build = true;
+                            }
+                            let done = if is_dirty { "Отменить правки" } else { "Закончить правку" };
+                            if ui.button(done).clicked() {
+                                st.draft = None;
+                                st.note = None;
+                            }
+                            if is_dirty {
+                                ui.colored_label(p.warn, "● не сохранено");
+                            }
                         }
                     }
-                    hint(ui, &p, "Нажмите на строку кода — выбрать строку для перехода в редактор");
                 });
+                if let Some((ok, msg)) = &st.note {
+                    ui.colored_label(if *ok { p.ok } else { p.warn }, msg);
+                }
                 ui.separator();
 
                 if let Some(err) = &st.read_err {
                     ui.label(RichText::new(err).color(p.err));
                     return;
                 }
+                let height = (avail_h - 105.0).max(200.0);
+                let rel = st.selected.clone().unwrap_or_default();
+                if let Some(draft) = st.draft.as_mut() {
+                    edit_view(ui, sh, &rel, st.highlight_line, &mut st.need_scroll, &mut st.place_cursor, draft, height, &mut req);
+                    return;
+                }
 
                 let target_line = st.highlight_line;
                 let scroll_now = std::mem::take(&mut st.need_scroll);
-                egui::ScrollArea::both().max_height((avail_h - 105.0).max(200.0)).show(ui, |ui| {
+                egui::ScrollArea::both().max_height(height).show(ui, |ui| {
                     for (idx, line) in st.lines.iter().enumerate() {
                         let ln = idx + 1;
                         let is_hl = target_line == Some(ln);
@@ -381,14 +543,13 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                                     }))
                                     .sense(egui::Sense::click()),
                                 );
-                                if lresp.clicked() {
+                                if lresp.clicked() || lresp.secondary_clicked() {
                                     st.highlight_line = Some(ln);
                                 }
                                 if lresp.double_clicked() {
-                                    if let Some(rel) = &st.selected {
-                                        sh.act(Act::OpenEditor(rel.clone(), Some(ln.to_string())));
-                                    }
+                                    req = Some(Req::Ext(rel.clone(), Some(ln), None));
                                 }
+                                lresp.context_menu(|ui| line_menu(ui, sh, &rel, Some(ln), true, &mut req));
                             })
                             .response;
                         if scroll_now && is_hl {
@@ -397,6 +558,93 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                     }
                 });
             });
+        });
+    });
+
+    if save_now && st.save(&root) && save_and_build {
+        st.pending = false;
+        st.disk_mtime = editor::src_mtime(&root, &sh.cfg);
+        if sh.st.virtual_connected() {
+            sh.job(Job::VTest(root.clone()));
+        } else {
+            sh.job(Job::VRebuild(root.clone(), sh.cfg.vboard_pg14));
+        }
+    }
+    match req {
+        Some(Req::Select(rel)) => {
+            st.select(&root, &rel);
+        }
+        Some(Req::Ext(rel, line, kind)) => match kind {
+            None => sh.act(Act::OpenEditor(rel, line.map(|n| n.to_string()))),
+            Some(k) => sh.act(Act::OpenEditorWith(root.join(rel), line, k)),
+        },
+        Some(Req::EditHere(rel, line)) => {
+            if st.select(&root, &rel) {
+                st.start_edit(&root, line);
+            }
+        }
+        Some(Req::Copy(text)) => ui.ctx().copy_text(text),
+        None => {}
+    }
+}
+
+/// Правка в студии: номера строк слева, текст без переноса, курсор ставится на `line`.
+#[allow(clippy::too_many_arguments)]
+fn edit_view(
+    ui: &mut egui::Ui,
+    sh: &Shared,
+    rel: &str,
+    line: Option<usize>,
+    jump: &mut bool,
+    place_cursor: &mut bool,
+    draft: &mut String,
+    height: f32,
+    req: &mut Option<Req>,
+) {
+    let p = sh.pal;
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let row_height = ui.fonts_mut(|f| f.row_height(&font));
+    let rows = draft.split('\n').count().max(1);
+    let numbers = (1..=rows).map(|n| format!("{n:5}")).collect::<Vec<_>>().join("\n");
+    let mut scroll = egui::ScrollArea::both().id_salt(("edit", rel)).auto_shrink([false, false]).max_height(height);
+    if std::mem::take(jump) {
+        let focus = line.unwrap_or(1).saturating_sub(1) as f32;
+        scroll = scroll.vertical_scroll_offset((focus * row_height - height * 0.35).max(0.0));
+    }
+    let start = line.map(|l| draft.split_inclusive('\n').take(l.saturating_sub(1)).map(|s| s.chars().count()).sum::<usize>());
+    let fg = p.fg;
+    scroll.show(ui, |ui| {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.label(RichText::new(numbers).font(font.clone()).color(p.muted));
+            let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _wrap: f32| {
+                let job = egui::text::LayoutJob::simple(text.as_str().to_owned(), font.clone(), fg, f32::INFINITY);
+                ui.fonts_mut(|f| f.layout_job(job))
+            };
+            let out = egui::TextEdit::multiline(draft)
+                .code_editor()
+                .frame(false)
+                .margin(egui::Margin::ZERO)
+                .desired_width(f32::INFINITY)
+                .desired_rows(rows)
+                .lock_focus(true)
+                .layouter(&mut layouter)
+                .show(ui);
+            if std::mem::take(place_cursor) {
+                if let Some(idx) = start {
+                    let mut state = out.state.clone();
+                    let at = egui::text::CCursor::new(idx);
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(at)));
+                    state.store(ui.ctx(), out.response.id);
+                }
+                out.response.request_focus();
+            }
+            let cursor_line = out
+                .cursor_range
+                .map(|r| draft.chars().take(r.primary.index).filter(|c| *c == '\n').count() + 1)
+                .or(line)
+                .unwrap_or(1);
+            out.response.context_menu(|ui| line_menu(ui, sh, rel, Some(cursor_line), false, req));
         });
     });
 }

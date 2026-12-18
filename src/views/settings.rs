@@ -2,6 +2,8 @@
 
 use crate::app::{Act, Shared};
 use crate::core::config::Config;
+use crate::core::editor;
+use crate::core::editors::EditorKind;
 use crate::core::firmware::Kind;
 use crate::core::openocd::OcdConfig;
 use crate::widgets::*;
@@ -11,6 +13,62 @@ use eframe::egui::{self, RichText};
 pub struct St {
     draft: Option<Config>,
     args: String,
+}
+
+impl St {
+    /// Настройки изменились с другого экрана: перечитать черновик.
+    pub fn forget(&mut self) {
+        self.draft = None;
+    }
+}
+
+fn kind_text(d: &Config, k: EditorKind) -> String {
+    match k {
+        EditorKind::Auto => match editor::chosen(d, Some(EditorKind::Auto)) {
+            Some(e) => format!("Автоматически ({})", e.kind.label()),
+            None => "Автоматически".into(),
+        },
+        EditorKind::Custom => k.label().into(),
+        k if editor::chosen(d, Some(k)).is_none() => format!("{} — не установлен", k.label()),
+        k => k.label().into(),
+    }
+}
+
+/// Выбор редактора: список и, где нужно, путь или своя команда. `true` — что-то изменилось.
+pub fn editor_picker(ui: &mut egui::Ui, p: &crate::theme::Pal, d: &mut Config) -> bool {
+    let mut changed = false;
+    ui.vertical(|ui| {
+        egui::ComboBox::from_id_salt("editor-kind")
+            .width(240.0)
+            .selected_text(kind_text(d, d.editor_kind))
+            .show_ui(ui, |ui| {
+                for k in EditorKind::ALL {
+                    let text = kind_text(d, k);
+                    if ui.selectable_label(d.editor_kind == k, text).clicked() && d.editor_kind != k {
+                        d.editor_kind = k;
+                        d.use_cursor = false;
+                        changed = true;
+                    }
+                }
+            });
+        let field = match d.editor_kind {
+            EditorKind::Zed => Some((&mut d.zed_exe, "пусто — автопоиск, либо путь к zed / cli")),
+            EditorKind::Cursor => Some((&mut d.cursor_exe, "пусто — автопоиск, либо путь к cursor")),
+            EditorKind::Custom => Some((&mut d.editor_cmd, "code -g {file}:{line}")),
+            _ => None,
+        };
+        if let Some((text, hint_text)) = field {
+            changed |= ui.add(egui::TextEdit::singleline(text).desired_width(420.0).hint_text(hint_text)).changed();
+        }
+        let note = match editor::chosen(d, None) {
+            Some(e) if e.kind == EditorKind::Custom => "Своя команда: {file} — путь, {line} — строка.".to_string(),
+            Some(e) if !e.jumps_to_line() => format!("{}: откроет файл, без перехода к строке.", e.kind.label()),
+            Some(e) => format!("{}: {}", e.kind.label(), e.exe),
+            None => "Редактор не найден: выберите другой или укажите путь.".into(),
+        };
+        ui.label(RichText::new(note).small().color(p.muted));
+    });
+    changed
 }
 
 pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
@@ -133,15 +191,8 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             let hint = d.kind().default_elf().unwrap_or_else(|| "путь к .elf из make / CubeIDE".into());
             ui.add(egui::TextEdit::singleline(&mut d.elf_path).desired_width(520.0).hint_text(hint));
             ui.end_row();
-            ui.label("Редактор");
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut d.use_cursor, false, "Zed");
-                ui.selectable_value(&mut d.use_cursor, true, "Cursor");
-            });
-            ui.end_row();
-            ui.label("Команда редактора");
-            let exe = if d.use_cursor { &mut d.cursor_exe } else { &mut d.zed_exe };
-            ui.add(egui::TextEdit::singleline(exe).desired_width(520.0).hint_text("Пусто — автопоиск, либо путь к CLI"));
+            ui.label("Открывать в");
+            editor_picker(ui, &p, d);
             ui.end_row();
         });
         let auto = d.fw_dir.trim().is_empty();
@@ -191,6 +242,11 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         } else {
             ui.label(RichText::new("В указанной папке нет app/app_main.c и rust/<вариант>/Cargo.toml.").small().color(p.warn));
         }
+    });
+    ui.add_space(8.0);
+    card(ui, &p, "Дополнительные экраны", |ui| {
+        ui.checkbox(&mut d.trust_enabled, "«Подлинность ПО» — подписанные пакеты прошивки и сверка Flash")
+            .on_hover_text("Выключите, если подписанные пакеты сейчас не нужны: экран пропадёт из меню. Включить можно в любой момент.");
     });
     ui.add_space(8.0);
     let mut reset = false;

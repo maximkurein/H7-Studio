@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod client;
 pub mod config;
 pub mod editor;
+pub mod editors;
 pub mod firmware;
 pub mod frame;
 pub mod fwlog;

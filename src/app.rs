@@ -77,6 +77,10 @@ pub enum Act {
     OpenEditor(String, Option<String>),
     /// Открыть папку прошивки в редакторе.
     OpenDirEditor(PathBuf),
+    /// Открыть файл на строке в другом редакторе (меню правой кнопки), не меняя настройку.
+    OpenEditorWith(PathBuf, Option<usize>, crate::core::editors::EditorKind),
+    /// Выбор редактора с экрана «Код»: сохраняется сразу.
+    SetEditor(Box<Config>),
     /// Открыть справочник `.proto` (опционально выбрав конкретное сообщение).
     OpenProto(Option<String>),
     /// Снять / поставить предохранитель записи для текущей платы.
@@ -292,6 +296,7 @@ impl App {
     fn run(&mut self, ctx: &egui::Context, a: Act) {
         match a {
             Act::Job(j) => self.worker.send(*j),
+            Act::Go(View::Trust) if !self.sh.cfg.trust_enabled => {}
             Act::Go(v) => self.sh.view = v,
             Act::SaveCfg(c) => {
                 if c.fw_dir != self.sh.cfg.fw_dir || c.kind() != self.sh.cfg.kind() {
@@ -368,6 +373,19 @@ impl App {
                 Ok(msg) => self.toast(Tone::Ok, msg),
                 Err(err) => self.toast(Tone::Err, err),
             },
+            Act::OpenEditorWith(path, line, kind) => match editor::open_with(Some(kind), &path, line, &self.sh.cfg) {
+                Ok(msg) => self.toast(Tone::Ok, msg),
+                Err(err) => self.toast(Tone::Err, err),
+            },
+            Act::SetEditor(c) => {
+                self.sh.cfg.editor_kind = c.editor_kind;
+                self.sh.cfg.use_cursor = c.use_cursor;
+                self.sh.cfg.zed_exe = c.zed_exe;
+                self.sh.cfg.cursor_exe = c.cursor_exe;
+                self.sh.cfg.editor_cmd = c.editor_cmd;
+                self.sh.cfg.save();
+                self.vs.settings.forget();
+            }
             Act::Arm(on) => {
                 self.sh.armed_link = if on { self.sh.st.link.clone() } else { None };
                 if on {
@@ -524,7 +542,7 @@ impl App {
                         sh.act(Act::Go(*v));
                     }
                 };
-                for n in &NAV[..PRIMARY] {
+                for n in NAV[..PRIMARY].iter().filter(|n| n.0 != View::Trust || sh.cfg.trust_enabled) {
                     item(ui, n, true);
                 }
                 ui.add_space(10.0);
@@ -636,6 +654,7 @@ impl eframe::App for App {
                     View::Log => views::log::show(ui, sh, &mut vs.log),
                     View::Checks => views::checks::show(ui, sh),
                     View::Swd => views::swd::show(ui, sh, &mut vs.swd),
+                    View::Trust if !sh.cfg.trust_enabled => views::overview::show(ui, sh, &mut vs.overview),
                     View::Trust => views::trust::show(ui, sh, &mut vs.trust),
                     View::Settings => views::settings::show(ui, sh, &mut vs.settings),
                 });

@@ -517,7 +517,10 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         ui.add_space(4.0);
         let mut zed_follow = sh.cfg.zed_follow;
         if ui
-            .checkbox(&mut zed_follow, "Открывать редактор при остановке")
+            .checkbox(&mut zed_follow, match crate::core::editor::chosen_name(&sh.cfg) {
+                Some(name) => format!("Открывать строку в {name} при остановке"),
+                None => "Открывать строку в редакторе при остановке".to_string(),
+            })
             .on_hover_text("При остановке ядра открывать активный файл и строку в редакторе")
             .changed()
         {
