@@ -41,6 +41,7 @@ pub enum View {
 /// (экран, значок, название, подсказка)
 pub const NAV: &[(View, &str, &str, &str)] = &[
     (View::Overview, "◉", "Связь", "UGCTL → студия → плата: подключение, мост, виртуальная плата"),
+    (View::Code, "✎", "Правка кода", "правка исходников здесь или в редакторе, сборка и прошивка платы по SWD"),
     (View::Tune, "◐", "Регулировка", "тракт, процесс и пуск — с чтением обратно и откатом"),
     (View::State, "◔", "Состояние", "лампочки BLOCK_STATE, датчики с графиками, события"),
     (View::Exchange, "⇄", "Журнал", "команды студии и UGCTL, лог платы, разбор байтов"),
@@ -51,18 +52,17 @@ pub const NAV: &[(View, &str, &str, &str)] = &[
     (View::Role, "⇅", "Роль и перемычка", "PG14, DD25, адреса БУ / БЗ / UNDEFINED"),
     (View::Swd, "⚙", "SWD-отладка", "OpenOCD / симулятор: ядро, исходники, регистры, CFSR/HFSR"),
     (View::Buses, "≣", "Шины и выводы", "что прошивка выставила на шины и стробы"),
-    (View::Board, "▦", "Плата NUCLEO", "NUCLEO-H743ZI2, разъёмы и цепи БУ/БЗ"),
-    (View::Mcu, "⊞", "Контроллер", "STM32H743ZIT6: структура, шины, такты, выводы"),
+    (View::Board, "▦", "Плата NUCLEO", "выбранная NUCLEO: разъёмы, светодиоды, цепи"),
+    (View::Mcu, "⊞", "Контроллер", "контроллер выбранной платы: структура, шины, такты, выводы"),
     (View::Memory, "▤", "Память и векторы", "Flash/RAM/D2 ETH DMA/MPU и таблица NVIC"),
     (View::Rtos, "⟳", "Исполнение", "задачи, стеки, куча, сторож, поток данных"),
     (View::Proto, "§", "Протокол (Nano)", "справочник device_control.proto, wire-теги и лимиты nanopb"),
-    (View::Code, "⌘", "Код и сборка", "исходники app/, запуск редактора и горячая пересборка"),
     (View::Log, "☰", "Лог платы", "текстовый лог прошивки USART3"),
     (View::Settings, "⚒", "Настройки", "адреса, порты, OpenOCD, редактор, прошивка"),
 ];
 
 /// Рабочие экраны — всегда на виду; остальное — в свёрнутом разделе «Инженерам».
-const PRIMARY: usize = 6;
+const PRIMARY: usize = 7;
 
 pub enum Act {
     Job(Box<Job>),
@@ -71,7 +71,7 @@ pub enum Act {
     RefreshPorts,
     Theme(bool),
     Assistant,
-    /// Открыть файл прошивки внутри экрана «Код и сборка» (относительный путь + якорь/номер строки).
+    /// Открыть файл прошивки внутри экрана «Правка кода» (относительный путь + якорь/номер строки).
     OpenCode(String, Option<String>),
     /// Открыть файл прошивки сразу в редакторе на нужной строке.
     OpenEditor(String, Option<String>),
@@ -79,6 +79,8 @@ pub enum Act {
     OpenDirEditor(PathBuf),
     /// Открыть файл на строке в другом редакторе (меню правой кнопки), не меняя настройку.
     OpenEditorWith(PathBuf, Option<usize>, crate::core::editors::EditorKind),
+    /// Переключить плату: NUCLEO-H743ZI2 (основная) ↔ NUCLEO-F767ZI (учебная).
+    Board(crate::core::boards::BoardId),
     /// Выбор редактора с экрана «Код»: сохраняется сразу.
     SetEditor(Box<Config>),
     /// Открыть справочник `.proto` (опционально выбрав конкретное сообщение).
@@ -176,7 +178,14 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext) -> App {
-        let cfg = if std::env::var_os("APP_SHOTS").is_some() { Config::default() } else { Config::load() };
+        let mut cfg = if std::env::var_os("APP_SHOTS").is_some() { Config::default() } else { Config::load() };
+        // Снимки учебной платы: APP_SHOTS_BOARD=f767 (и при желании H7_FW_KIND).
+        if std::env::var_os("APP_SHOTS").is_some() && std::env::var("APP_SHOTS_BOARD").as_deref() == Ok("f767") {
+            cfg.switch_board(crate::core::boards::BoardId::F767);
+            if let Ok(k) = std::env::var("H7_FW_KIND") {
+                cfg.fw_kind = k;
+            }
+        }
         theme::install_fonts(&cc.egui_ctx);
         let pal = Pal::get(cfg.dark);
         theme::apply(&cc.egui_ctx, &pal);
@@ -186,6 +195,7 @@ impl App {
         worker.send(Job::WatchSet(cfg.watch.clone()));
         worker.send(Job::NodeCfg(cfg.node_addr.clone(), cfg.node_token.clone()));
         worker.send(Job::Compare(cfg.compare_virtual));
+        worker.send(Job::Board(cfg.board));
         worker.send(Job::FwKind(cfg.kind()));
         worker.send(Job::BridgeAccess(cfg.bridge_access()));
         if cfg.bridge_on {
@@ -377,6 +387,20 @@ impl App {
                 Ok(msg) => self.toast(Tone::Ok, msg),
                 Err(err) => self.toast(Tone::Err, err),
             },
+            Act::Board(b) if b == self.sh.cfg.board => {}
+            Act::Board(b) => {
+                let old_kind = self.sh.cfg.kind();
+                self.sh.cfg.switch_board(b);
+                self.sh.cfg.save();
+                self.vs.settings.forget();
+                self.worker.send(Job::Board(b));
+                self.worker.send(Job::Image(None));
+                if self.sh.cfg.kind() != old_kind {
+                    self.worker.send(Job::FwKind(self.sh.cfg.kind()));
+                }
+                let p = b.profile();
+                self.toast(Tone::Ok, format!("Плата: {} · {}", p.board, p.role));
+            }
             Act::SetEditor(c) => {
                 self.sh.cfg.editor_kind = c.editor_kind;
                 self.sh.cfg.use_cursor = c.use_cursor;
@@ -424,7 +448,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("H7 Studio").size(17.0).strong().color(p.fg));
-                    ui.label(RichText::new("STM32H743ZIT6 · плата контроллера БУ/БЗ").color(p.muted));
+                    board_switch(ui, sh);
                     ui.add_space(12.0);
                     let link = sh.st.link.as_deref().map(|a| {
                         if sh.st.link_virtual {
@@ -740,5 +764,36 @@ fn nano_route_overview_and_protocol() {
         }
         assert!(sh.acts.borrow().iter().any(|a| matches!(a, Act::Go(View::Proto))), "{profile} {pos:?}");
         assert!(frame(vec![], true).iter().any(|(s, _)| s.contains("Как работает Nano")));
+    }
+}
+
+/// Выбор платы в шапке и подсказка, если по SWD отвечает другая.
+fn board_switch(ui: &mut egui::Ui, sh: &Shared) {
+    use crate::core::boards::BoardId;
+    let p = sh.pal;
+    let cur = sh.cfg.profile();
+    egui::ComboBox::from_id_salt("board-switch")
+        .selected_text(RichText::new(format!("{} · {}", cur.board, cur.chip)).color(p.fg2))
+        .width(250.0)
+        .show_ui(ui, |ui| {
+            for b in BoardId::ALL {
+                let pr = b.profile();
+                let text = format!("{} · {}\n{}", pr.board, pr.chip, pr.role);
+                if ui.selectable_label(b == sh.cfg.board, text).clicked() {
+                    sh.act(Act::Board(b));
+                }
+            }
+        })
+        .response
+        .on_hover_text(format!("{} — {}. Папка прошивки, вид и ELF у каждой платы свои.", cur.board, cur.role));
+    if let Some(other) = sh.st.swd.as_ref().and_then(|s| s.chip).filter(|c| *c != sh.cfg.board) {
+        let o = other.profile();
+        if ui
+            .add(egui::Button::new(RichText::new(format!("⚠ по SWD {} — переключить", o.short)).color(p.warn)))
+            .on_hover_text(format!("ST-Link видит {} ({}), а выбрана {}.", o.board, o.chip, cur.board))
+            .clicked()
+        {
+            sh.act(Act::Board(other));
+        }
     }
 }

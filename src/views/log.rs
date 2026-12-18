@@ -47,7 +47,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         if info != &Default::default() {
             let reset = info
                 .reset_flags
-                .map(|f| format!("сброс 0x{f:08X} ({})", crate::core::catalog::rsr_reasons(f).join(", ")))
+                .map(|f| format!("сброс 0x{f:08X} ({})", sh.cfg.profile().reset_reasons(f).join(", ")))
                 .unwrap_or_else(|| "сброс —".into());
             ui.label(
                 RichText::new(format!(

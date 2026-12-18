@@ -1,4 +1,4 @@
-//! «Подлинность ПО» для NUCLEO-H743ZI2: тот же подписанный пакет v1 и та же цепочка, что в Pill Studio
+//! «Подлинность ПО» для NUCLEO-H743ZI2 и учебной NUCLEO-F767ZI: тот же подписанный пакет v1 и та же цепочка, что в Pill Studio
 //! (общие `fwtrust.rs` и `trust_view.rs`). Студия не прошивает плату: она проверяет пакет и сверяет
 //! Flash по SWD с подписанным образом — «на плате подлинное ПО» или «на плате другое ПО».
 use crate::app::Shared;
@@ -28,6 +28,26 @@ pub const H743: Spec = Spec {
     payload: Payload::Version { ram: RAM },
 };
 
+/// ITCM, DTCM, SRAM1, SRAM2 STM32F767.
+const RAM_F767: &[(u32, u32)] = &[(0x0000_0000, 0x0000_4000), (0x2000_0000, 0x2008_0000)];
+
+pub const F767: Spec = Spec {
+    id: "stm32f767zi",
+    model: "F767ZI",
+    board: "NUCLEO-F767ZI",
+    flash_base: 0x0800_0000,
+    flash_size: 2 * 1024 * 1024,
+    variants: &["c", "rust-superloop", "rust-async"],
+    payload: Payload::Version { ram: RAM_F767 },
+};
+
+pub fn spec(board: crate::core::boards::BoardId) -> &'static Spec {
+    match board {
+        crate::core::boards::BoardId::H743 => &H743,
+        crate::core::boards::BoardId::F767 => &F767,
+    }
+}
+
 type Checked = Result<VerifiedPackage, Failure>;
 
 #[derive(Default)]
@@ -41,6 +61,7 @@ pub struct St {
     watch: Option<Instant>,
     variant: Option<&'static str>,
     auto: bool,
+    board: crate::core::boards::BoardId,
 }
 
 impl St {
@@ -61,7 +82,7 @@ impl St {
         if self.package.trim().is_empty() || self.key.trim().is_empty() {
             return None;
         }
-        Some(fwtrust::verify_package(Path::new(self.package.trim()), Path::new(self.key.trim()), &H743, self.wanted()))
+        Some(fwtrust::verify_package(Path::new(self.package.trim()), Path::new(self.key.trim()), spec(self.board), self.wanted()))
     }
 
     fn verify(&mut self) {
@@ -95,8 +116,9 @@ impl St {
 pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     let p = sh.pal;
     let kind = sh.cfg.kind();
-    if st.variant != Some(kind.id()) {
+    if st.variant != Some(kind.id()) || st.board != sh.cfg.board {
         st.variant = Some(kind.id());
+        st.board = sh.cfg.board;
         st.result = None;
     }
     if std::mem::take(&mut st.auto) {
@@ -120,7 +142,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         ui,
         &p,
         "Подлинность ПО",
-        &format!("NUCLEO-H743ZI2 (STM32H743ZIT6) · вариант прошивки из настроек: {}", kind.label()),
+        &format!("{} ({}) · вариант прошивки из настроек: {}", sh.cfg.profile().board, sh.cfg.profile().chip, kind.label()),
     );
     trust_view::help_button(ui, &p);
     ui.add_space(6.0);
@@ -205,7 +227,15 @@ mod tests {
 
     #[test]
     fn empty_screen_renders_and_spec_fits_h743() {
-        assert_eq!(H743.flash_size, crate::core::h743::MEM_REGIONS.iter().find(|r| r.start == 0x0800_0000).unwrap().size_kb * 1024);
+        for b in crate::core::boards::BoardId::ALL {
+            let pr = b.profile();
+            let flash = pr.mem.iter().find(|r| r.start == 0x0800_0000).unwrap();
+            assert_eq!(spec(b).flash_size, flash.size_kb * 1024);
+            assert_eq!(spec(b).board, pr.board);
+            for (lo, hi) in match spec(b).payload { Payload::Version { ram } => ram, _ => unreachable!() } {
+                assert!(pr.in_memory(*lo, 4) && pr.in_memory(hi - 4, 4), "{}: RAM 0x{lo:08X}", pr.short);
+            }
+        }
         let mut st = St::default();
         st.verify();
         assert!(st.result.is_none() && st.note.is_some());

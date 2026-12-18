@@ -1,6 +1,6 @@
 use crate::{
     app::{Act, Shared},
-    core::{editor, elf::Image, h743},
+    core::{editor, elf::Image},
     worker::Job,
 };
 use eframe::egui;
@@ -86,7 +86,7 @@ fn address(ui: &mut egui::Ui, sh: &Shared, img: &Image, addr: u32) {
 
 pub fn map(ui: &mut egui::Ui, sh: &Shared, img: &Image, filter: &mut String) {
     ui.label("ELF · адреса при исполнении");
-    for r in h743::MEM_REGIONS {
+    for r in sh.cfg.profile().mem {
         let end = r.start + r.size_kb * 1024;
         let size: u32 = img
             .sections
@@ -103,7 +103,7 @@ pub fn map(ui: &mut egui::Ui, sh: &Shared, img: &Image, filter: &mut String) {
     }
     ui.collapsing("Секции и буферы", |ui| {
         for s in &img.sections {
-            let r = h743::MEM_REGIONS.iter().find(|r| (r.start..r.start + r.size_kb * 1024).contains(&s.addr));
+            let r = sh.cfg.profile().mem.iter().find(|r| (r.start..r.start + r.size_kb * 1024).contains(&s.addr));
             ui.monospace(format!(
                 "0x{:08X}  {:>8} Б  {:20} {}",
                 s.addr,
@@ -159,7 +159,7 @@ pub fn vectors(ui: &mut egui::Ui, sh: &Shared) {
             let val = words.get(n).copied();
             let got = live.and_then(|(_, v)| v.get(n)).copied();
             ui.monospace((n as i32 - 16).to_string());
-            ui.label(h743::VECTORS.iter().find(|v| v.offset as usize == n * 4).map_or("—", |v| v.name));
+            ui.label(sh.cfg.profile().vectors.iter().find(|v| v.offset as usize == n * 4).map_or("—", |v| v.name));
             if let (Some(i), Some(a)) = (img, val) {
                 address(ui, sh, i, a)
             } else {

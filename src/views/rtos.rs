@@ -89,6 +89,10 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             });
             return;
         }
+        if !sh.cfg.profile().project {
+            hint(ui, &p, &format!("Справочная схема задач FreeRTOS — у проекта БУ/БЗ на NUCLEO-H743ZI2. На {} студия показывает то, что прочитает по SWD и из лога.", sh.cfg.profile().board));
+            return;
+        }
         ui.collapsing("Справочно · проектная конфигурация FreeRTOS и схема задач",|ui|{
         ui.columns(2, |cols| {
             card(&mut cols[0], &p, "Задачи FreeRTOS и стеки", |ui| {
@@ -327,8 +331,9 @@ fn execution(ui: &mut egui::Ui, sh: &Shared) {
         });
     }
     if let Some(swd) = s.swd.as_ref().filter(|x| !x.sim) {
-        if let Some((_, _, Some(flags))) = swd.regs.iter().find(|r| r.1 == crate::core::catalog::reg::RCC_RSR) {
-            ui.label(format!("SWD · RCC_RSR 0x{flags:08X} · {}", crate::core::catalog::rsr_reasons(*flags).join(", ")));
+        let pr = swd.chip.unwrap_or(sh.cfg.board).profile();
+        if let Some((_, _, Some(flags))) = swd.regs.iter().find(|r| r.1 == pr.reset_reg.1) {
+            ui.label(format!("SWD · {} 0x{flags:08X} · {}", pr.reset_reg.0, pr.reset_reasons(*flags).join(", ")));
         }
         if let Some((c, h, _, _)) = swd.faults {
             ui.label(format!("CFSR 0x{c:08X} · HFSR 0x{h:08X} · {}", crate::core::openocd::cfsr_ru(c).join(", ")));

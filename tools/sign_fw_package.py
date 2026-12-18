@@ -35,6 +35,10 @@ TARGETS = {
                  ram=[(0x00000000, 0x00010000), (0x20000000, 0x20020000), (0x24000000, 0x24080000),
                       (0x30000000, 0x30048000), (0x38000000, 0x38010000)],
                  variants=["c", "rust-superloop", "rust-async"]),
+    # NUCLEO-F767ZI, training board of H7 Studio: ITCM 16 KB, DTCM + SRAM1 + SRAM2 = 512 KB
+    "f767": dict(id="stm32f767zi", size=2 * 1024 * 1024, sp=None, hard_float=True,
+                 ram=[(0x00000000, 0x00004000), (0x20000000, 0x20080000)],
+                 variants=["c", "rust-superloop", "rust-async"]),
 }
 
 

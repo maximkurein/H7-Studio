@@ -86,6 +86,8 @@ pub struct SwdView {
     pub state: String,
     pub sim: bool,
     pub idcode: Option<u32>,
+    /// Какая из двух плат отвечает по SWD (по DBGMCU_IDCODE).
+    pub chip: Option<crate::core::boards::BoardId>,
     pub core_regs: Vec<(String, u32)>,
     pub regs: Vec<(String, u32, Option<u32>)>,
     pub breaks: Vec<u32>,
@@ -210,6 +212,8 @@ pub struct State {
     pub image: Option<Arc<elf::Image>>,
     pub image_error: Option<String>,
     pub stale: bool,
+    /// Последняя сборка / прошивка настоящей платы: удалась ли, хвост вывода cargo и OpenOCD.
+    pub flash_run: Option<(bool, Vec<String>)>,
     /// Адрес, к которому подключены, и подключены ли к виртуальной плате.
     pub link: Option<String>,
     pub link_virtual: bool,
@@ -235,6 +239,8 @@ pub struct State {
     pub vfw_info: crate::core::fwlog::FwInfo,
     /// Вид прошивки из настроек (C / Rust): от него зависят обмен, трасса и виртуальная плата.
     pub fw_kind: crate::core::firmware::Kind,
+    /// Плата, для которой работает поток (подтверждение `Job::Board`).
+    pub board: crate::core::boards::BoardId,
     pub swd: Option<SwdView>,
     pub checks: Vec<Check>,
     pub checks_t: Option<f64>,
@@ -326,6 +332,9 @@ pub enum Job {
     VRebuild(std::path::PathBuf, Pg14),
     Trial,
     VTest(std::path::PathBuf),
+    /// Собрать Rust-вариант cargo и (если `flash`) прошить выбранную плату по SWD:
+    /// `program … verify reset`, затем загрузить ELF и сверить Flash.
+    BuildFlash { fw_dir: std::path::PathBuf, kind: crate::core::firmware::Kind, elf: std::path::PathBuf, ocd: OcdConfig, flash: bool },
     VTemp(f32),
     VStopSignal,
     Status,
@@ -347,6 +356,8 @@ pub enum Job {
     LogSend(String),
     /// Вид прошивки из настроек.
     FwKind(crate::core::firmware::Kind),
+    /// Выбрана другая плата: SWD и проверки чипа — по её профилю.
+    Board(crate::core::boards::BoardId),
     SwdStart(OcdConfig),
     SwdSim,
     SwdStop,
@@ -444,6 +455,8 @@ impl Worker {
 }
 
 struct Io {
+    /// Выбранная плата (H743 или F767): адреса IDCODE, памяти и регистров.
+    board: crate::core::boards::BoardId,
     /// Вид прошивки, из которого собрана загруженная виртуальная плата.
     vboard_kind: crate::core::firmware::Kind,
     fw_kind: crate::core::firmware::Kind,
@@ -501,6 +514,7 @@ impl Io {
             log_sink: Arc::new(Mutex::new(vec![])),
             log_port: None,
             fw_kind: Default::default(),
+            board: Default::default(),
             vboard_kind: Default::default(),
             gdb_port: 0,
             ocd: None,
@@ -732,26 +746,25 @@ impl Io {
 
     fn read_vectors(&mut self) -> Result<(u32, Vec<u32>), String> {
         let o = self.ocd.as_mut().ok_or("Нужен ST-Link")?;
-        if o.read_words(reg::DBGMCU_IDCODE, 1)?[0] & 0xfff != reg::DEV_ID_H743 {
-            return Err("Проверьте модель STM32H743".into());
+        let p = self.board.profile();
+        if o.read_words(p.idcode_addr, 1)?[0] & 0xfff != p.dev_id {
+            return Err(format!("По SWD отвечает не {}", p.chip));
         }
         let base = o.read_words(0xe000ed08, 1)?[0];
-        let allowed = crate::core::h743::MEM_REGIONS
-            .iter()
-            .any(|r| base >= r.start && base.saturating_add(166 * 4) <= r.start + r.size_kb * 1024);
-        if !allowed || base & 0x7f != 0 {
+        if !p.in_memory(base, p.vector_words * 4) || base & 0x7f != 0 {
             return Err(format!("VTOR 0x{base:08X} вне поддерживаемой памяти"));
         }
-        Ok((base, o.read_words(base, 166)?))
+        Ok((base, o.read_words(base, p.vector_words)?))
     }
 
     /// Только чтение: Flash по SWD против байтов проверенного пакета.
     fn signed_readback(&mut self, base: u32, image: &[u8]) -> crate::fwtrust::OnBoard {
         use crate::fwtrust::OnBoard;
         let Some(o) = self.ocd.as_mut() else { return OnBoard::Unread("нужен ST-Link и настоящая плата".into()) };
-        match o.read_words(reg::DBGMCU_IDCODE, 1) {
-            Ok(w) if w[0] & 0xfff == reg::DEV_ID_H743 => {}
-            Ok(_) => return OnBoard::Unread("по SWD отвечает не STM32H743".into()),
+        let p = self.board.profile();
+        match o.read_words(p.idcode_addr, 1) {
+            Ok(w) if w[0] & 0xfff == p.dev_id => {}
+            Ok(_) => return OnBoard::Unread(format!("по SWD отвечает не {}", p.chip)),
             Err(e) => return OnBoard::Unread(e),
         }
         crate::fwtrust::compare_flash(image, base, |addr, len| {
@@ -772,8 +785,9 @@ impl Io {
         if !img.current() {
             return Err("ELF изменён. Загрузите снова".into());
         }
-        if o.read_words(reg::DBGMCU_IDCODE, 1)?[0] & 0xfff != reg::DEV_ID_H743 {
-            return Err("Чип не соответствует H743".into());
+        let p = self.board.profile();
+        if o.read_words(p.idcode_addr, 1)?[0] & 0xfff != p.dev_id {
+            return Err(format!("Чип не соответствует {} — переключите плату", p.short));
         }
         if let Some(a) = action {
             if img.stale() {
@@ -807,6 +821,92 @@ impl Io {
         Ok(())
     }
 
+    /// «Собрать и прошить»: cargo build --release в `rust/<вариант>`, затем OpenOCD
+    /// `program … verify reset` на выбранную плату (чип сверяется по IDCODE), ELF и сверка Flash.
+    fn build_flash(
+        &mut self,
+        fw_dir: &std::path::Path,
+        kind: crate::core::firmware::Kind,
+        elf: &std::path::Path,
+        ocd: OcdConfig,
+        flash: bool,
+    ) -> Result<String, String> {
+        let p = self.board.profile();
+        self.edit(|st| st.flash_run = Some((false, vec![])));
+        let Some(dir) = kind.crate_dir() else {
+            return Err("У C-проекта нет полного образа для прошивки из студии: соберите его в CubeIDE или выберите вид Rust".into());
+        };
+        let crate_dir = fw_dir.join(dir);
+        self.busy(Some("cargo build --release"));
+        let cargo = crate::core::vboard::cargo_bin();
+        let mut cmd = std::process::Command::new(&cargo);
+        cmd.current_dir(&crate_dir).args(["build", "--release", "--color", "never"]);
+        if let Some(bin) = cargo.parent() {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let mut dirs = vec![bin.to_path_buf()];
+            dirs.extend(std::env::split_paths(&path));
+            if let Ok(joined) = std::env::join_paths(dirs) {
+                cmd.env("PATH", joined);
+            }
+        }
+        for var in ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_WRAPPER"] {
+            cmd.env_remove(var);
+        }
+        let out = cmd.output().map_err(|e| format!("cargo: {e}"))?;
+        let text = String::from_utf8_lossy(&out.stderr).into_owned();
+        let tail: Vec<String> = text.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().map(str::to_string).collect();
+        self.edit(|st| st.flash_run = Some((false, tail)));
+        if !out.status.success() {
+            return Err(format!("Ошибка сборки {}", kind.label()));
+        }
+        if !elf.is_file() {
+            return Err(format!("Собрано, но нет ELF {}", elf.display()));
+        }
+        self.job(Job::Image(Some((elf.to_path_buf(), fw_dir.to_path_buf()))));
+        if !flash {
+            return Ok("Собрано".into());
+        }
+        if self.ocd.is_none() {
+            self.job(Job::SwdStart(ocd));
+        }
+        self.busy(Some(&format!("прошивка {} по SWD", p.short)));
+        let Some(o) = self.ocd.as_mut() else {
+            return Err("SWD не подключён: проверьте ST-Link и OpenOCD".into());
+        };
+        let id = o.read_words(p.idcode_addr, 1).map_err(|e| format!("IDCODE: {e}"))?[0];
+        if id & 0xfff != p.dev_id {
+            let other = crate::core::boards::detect(self.board, |a| o.read_words(a, 1).ok().map(|v| v[0]));
+            return Err(match other {
+                Some((b, _)) => format!("По SWD отвечает {}, а выбрана {} — прошивка отменена", b.profile().board, p.board),
+                None => format!("По SWD отвечает не {} (IDCODE 0x{id:08X}) — прошивка отменена", p.chip),
+            });
+        }
+        let path = elf.to_string_lossy().replace('\\', "/");
+        let command = format!("program {{{path}}} verify reset");
+        // стирание секторов H743 (128 КБ) идёт секундами: ждём дольше обычных 30 с
+        o.set_read_timeout(Duration::from_secs(120));
+        let r = o.eval(&command);
+        o.set_read_timeout(Duration::from_secs(30));
+        let r = r?;
+        let lines: Vec<String> = std::iter::once(command).chain(r.lines().map(str::to_string)).collect();
+        self.edit(|st| {
+            if let Some((_, out)) = st.flash_run.as_mut() {
+                out.extend(lines);
+            }
+        });
+        if r.contains("Error") || r.contains("failed") {
+            return Err(format!("OpenOCD не прошил {}", p.board));
+        }
+        self.swd_read();
+        self.job(Job::Verify);
+        let verified = self.st.lock().ok().and_then(|s| s.swd.as_ref().and_then(|s| s.verified.clone()));
+        match verified {
+            Some(Ok(n)) => Ok(format!("Прошито и сверено: {} · {n} сегм. Flash = ELF, плата перезапущена", p.board)),
+            Some(Err(e)) => Err(format!("Прошито, но сверка Flash не прошла: {e}")),
+            None => Ok(format!("Прошито: {}, плата перезапущена", p.board)),
+        }
+    }
+
     fn job(&mut self, j: Job) {
         match j {
             Job::Connect(..) | Job::Discover(_) if self.exchange_unavailable("Подключение к плате") => {}
@@ -817,10 +917,20 @@ impl Io {
                 self.connect(&addr, false, Some(role));
                 self.busy(None);
             }
+            Job::ConnectVirtual { fw_dir, .. }
+                if self.board != crate::core::boards::BoardId::H743
+                    && crate::core::editor::select_fw_dir_for(self.board, &fw_dir)
+                        .is_none_or(|p| !p.join("app/app_main.c").is_file()) =>
+            {
+                self.toast(
+                    Tone::Warn,
+                    "Виртуальная плата исполняет проект БУ/БЗ. В папке прошивки учебной F767 его нет (app/app_main.c) — переключитесь на H743 или укажите перенесённый проект в Настройках",
+                );
+            }
             Job::ConnectVirtual { port, pg14, fw_dir } => {
                 let active_pg14 = self.vb.as_ref().filter(|v| v.port == port).map_or(pg14, |v| v.pg14);
                 let manual = !fw_dir.trim().is_empty();
-                if let Some(path) = crate::core::editor::select_fw_dir(&fw_dir) {
+                if let Some(path) = crate::core::editor::select_fw_dir_for(self.board, &fw_dir) {
                     let mtime = crate::core::firmware::latest_src_mtime(&path, self.fw_kind).unwrap_or(0);
                     if (self.vboard_kind != self.fw_kind
                         || self.vboard_source.as_ref().is_none_or(|(loaded, stamp)| *loaded != path || *stamp != mtime))
@@ -971,6 +1081,33 @@ impl Io {
                 } else {
                     self.toast(Tone::Warn, "Откройте порт лога USART3 или запустите виртуальную плату");
                 }
+            }
+            Job::Board(board) => {
+                if self.board != board {
+                    self.board = board;
+                    // OpenOCD был запущен с целью прежней платы
+                    if self.ocd.take().is_some() {
+                        self.edit(|st| st.swd = None);
+                    }
+                    self.edit(|st| st.board = board);
+                }
+            }
+            Job::BuildFlash { fw_dir, kind, elf, ocd, flash } => {
+                let r = self.build_flash(&fw_dir, kind, &elf, ocd, flash);
+                let ok = r.is_ok();
+                let mut out = self.st.lock().map(|s| s.flash_run.clone()).ok().flatten().map(|f| f.1).unwrap_or_default();
+                match r {
+                    Ok(msg) => {
+                        out.push(msg.clone());
+                        self.toast(Tone::Ok, msg);
+                    }
+                    Err(e) => {
+                        out.push(e.clone());
+                        self.toast(Tone::Err, e);
+                    }
+                }
+                self.edit(|st| st.flash_run = Some((ok, out)));
+                self.busy(None);
             }
             Job::FwKind(kind) => {
                 self.fw_kind = kind;
@@ -2530,7 +2667,9 @@ impl Io {
         }
         o.set_read_timeout(Duration::from_secs(2));
         let state = o.state();
-        let idcode = o.read_words(reg::DBGMCU_IDCODE, 1).ok().map(|v| v[0]);
+        let found = crate::core::boards::detect(self.board, |a| o.read_words(a, 1).ok().map(|v| v[0]));
+        let chip = found.map(|f| f.0);
+        let idcode = found.map(|f| f.1);
         let image = {
             let st = self.st.lock().unwrap_or_else(|e| e.into_inner());
             st.image
@@ -2538,18 +2677,10 @@ impl Io {
                 .filter(|_| st.swd.as_ref().is_some_and(|s| s.idcode == idcode && matches!(s.verified, Some(Ok(_)))))
         };
         let report = image.and_then(|i| crate::core::diag::Report::read(&i, o));
-        let list: [(&str, u32); 8] = [
-            ("RCC_RSR — причина сброса", reg::RCC_RSR),
-            ("GPIOG_IDR — PG14 перемычка, PG0..8 стробы", reg::GPIOG_IDR),
-            ("GPIOG_ODR", reg::GPIOG_ODR),
-            ("GPIOF_ODR — шина PF0..15", reg::GPIOF_ODR),
-            ("GPIOF_IDR", reg::GPIOF_IDR),
-            ("GPIOB_ODR — LD1 PB0, LD2 PB14", reg::GPIOB_ODR),
-            ("GPIOE_ODR — LD3 PE1", reg::GPIOE_ODR),
-            ("DBGMCU_IDCODE", reg::DBGMCU_IDCODE),
-        ];
+        // регистры той платы, что отвечает; не узнали чип — выбранной
+        let list = chip.unwrap_or(self.board).profile().swd_regs();
         let regs: Vec<(String, u32, Option<u32>)> =
-            list.iter().map(|(n, a)| (n.to_string(), *a, o.read_words(*a, 1).ok().map(|v| v[0]))).collect();
+            list.into_iter().map(|(n, a)| { let v = o.read_words(a, 1).ok().map(|v| v[0]); (n, a, v) }).collect();
         let mut core_regs = Vec::new();
         let mut disasm = Vec::new();
         if state == "halted" {
@@ -2589,13 +2720,13 @@ impl Io {
                 s.report = report;
                 s.state = state;
                 s.idcode = idcode;
+                s.chip = chip;
                 s.regs = regs;
                 s.core_regs = core_regs;
                 s.disasm = disasm;
                 s.log = log;
             }
         });
-        let _ = catalog::reg::DEV_ID_H743;
     }
 }
 

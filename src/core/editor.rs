@@ -1,6 +1,7 @@
 //! Поиск папки прошивки, номеров строк в исходниках и запуск внешнего редактора
 //! (Zed, VS Code, Cursor, TextEdit / Блокнот или своя команда).
 
+use crate::core::boards::BoardId;
 use crate::core::config::Config;
 use crate::core::editors::{self, Editor, EditorKind};
 use crate::core::firmware::{self, Source};
@@ -15,29 +16,34 @@ pub fn src_mtime(root: &Path, cfg: &Config) -> Option<u64> {
     firmware::latest_src_mtime(root, cfg.kind())
 }
 
-pub fn firmware_sources() -> Vec<Source> {
-    let paths = std::env::var_os("H7_FW_DIR")
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .into_iter()
-        .chain(vboard::fw_dir().map(PathBuf::from))
-        .collect();
+/// Папки прошивки выбранной платы: для H743 ещё `H7_FW_DIR` и встроенная в студию.
+pub fn firmware_sources_for(board: BoardId) -> Vec<Source> {
+    let paths = if board == BoardId::H743 {
+        std::env::var_os("H7_FW_DIR")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .into_iter()
+            .chain(vboard::fw_dir().map(PathBuf::from))
+            .collect()
+    } else {
+        vec![]
+    };
     let anchors = std::env::current_dir()
         .ok()
         .into_iter()
         .chain(std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)));
-    firmware::discover(paths, anchors)
+    firmware::discover_named(paths, anchors, board.profile().fw_dirs)
 }
 
 /// Найти корень репозитория прошивки STM32H743 (`app/app_main.c`).
 pub fn resolve_fw_dir(cfg: &Config) -> Option<PathBuf> {
-    select_fw_dir(&cfg.fw_dir)
+    select_fw_dir_for(cfg.board, &cfg.fw_dir)
 }
 
-pub fn select_fw_dir(manual: &str) -> Option<PathBuf> {
+pub fn select_fw_dir_for(board: BoardId, manual: &str) -> Option<PathBuf> {
     let manual = manual.trim();
     if manual.is_empty() {
-        firmware_sources().into_iter().next().map(|s| s.path)
+        firmware_sources_for(board).into_iter().next().map(|s| s.path)
     } else {
         let path = Path::new(manual);
         let expanded = path.strip_prefix("~").ok().and_then(|rest| dirs::home_dir().map(|home| home.join(rest)));

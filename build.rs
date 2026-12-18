@@ -51,7 +51,7 @@ fn fw_dir() -> Option<PathBuf> {
         return firmware::Source::open(PathBuf::from(env_dir)).filter(|s| s.has(firmware::Kind::C)).map(|s| s.path);
     }
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let mut sources = firmware::discover(vec![], [manifest]);
+    let mut sources = firmware::discover_named(vec![], [manifest], &["H743ZI2", "STM32H743"]);
     sources.retain(|s| s.has(firmware::Kind::C));
     for source in &sources {
         let header = source.path.join("app/common/version.h");

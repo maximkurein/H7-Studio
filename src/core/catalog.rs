@@ -246,6 +246,7 @@ pub mod reg {
 }
 
 /// Флаги RCC_RSR → русские причины сброса.
+#[cfg(test)]
 pub fn rsr_reasons(rsr: u32) -> Vec<&'static str> {
     let bits: [(u32, &str); 8] = [
         (30, "LPWR — низкое энергопотребление"),

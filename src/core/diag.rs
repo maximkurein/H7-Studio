@@ -82,8 +82,9 @@ impl Report {
         let s = img.symbols.iter().find(|s| s.name == "g_h7_diag" && s.size == 224 && !s.code)?;
         let a = s.addr;
         if a & 3 != 0
-            || !super::h743::MEM_REGIONS
+            || !super::boards::BoardId::ALL
                 .iter()
+                .flat_map(|b| b.profile().mem)
                 .any(|r| r.start >= 0x20000000 && a >= r.start && a.saturating_add(224) <= r.start + r.size_kb * 1024)
         {
             return None;

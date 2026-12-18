@@ -1,4 +1,4 @@
-//! Экран «Код и сборка»: исходники прошивки `STM32H743/app/` (или `rust/`), правка прямо
+//! Экран «Правка кода»: исходники прошивки выбранной платы (`app/` или `rust/`), правка прямо
 //! здесь или в выбранном редакторе (Zed, VS Code, Cursor, TextEdit, своя команда) — меню по
 //! правой кнопке, — и горячая пересборка виртуальной платы без перезапуска H7 Studio.
 
@@ -35,6 +35,10 @@ pub struct St {
     place_cursor: bool,
     /// Сообщение под панелью кода (сохранено, ошибка, «сначала сохраните»).
     note: Option<(bool, String)>,
+    /// «Автосборка и прошивка при сохранении» на настоящую плату и последний учтённый срез исходников.
+    auto_flash: bool,
+    flash_seen: Option<(Option<u64>, std::time::Instant)>,
+    flash_done: Option<u64>,
 }
 
 /// Что попросили меню или кнопки; выполняется после отрисовки.
@@ -283,19 +287,33 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     let fw = editor::resolve_fw_dir(&sh.cfg);
     let ed_name = editor::chosen_name(&sh.cfg).unwrap_or("редакторе");
 
+    let pr = sh.cfg.profile();
     h1(
         ui,
         &p,
-        "Код прошивки и редактор",
-        "Правая кнопка по файлу или строке — меню: открыть в редакторе или править здесь. Двойной щелчок — открыть строку в редакторе. Сборка обновляет только виртуальную плату.",
+        "Правка кода",
+        &format!(
+            "{}: правьте здесь или в своём редакторе → сохраните → соберите и прошейте отсюда. Правая кнопка по файлу или строке — меню, двойной щелчок — строка в редакторе.",
+            pr.board
+        ),
     );
 
     let Some(root) = fw else {
         card(ui, &p, "Папка прошивки не найдена", |ui| {
-            para(ui, &p, "Укажите путь к репозиторию STM32H743 (где лежит app/app_main.c) на экране «Настройки» → «Папка прошивки».");
+            para(
+                ui,
+                &p,
+                &format!(
+                    "Укажите папку прошивки {} в «Настройках» → «Папка прошивки». Студия сама ищет {} в ~/Project и ~/Project/ProjectSTM.",
+                    pr.board,
+                    pr.fw_dirs.join(", ")
+                ),
+            );
         });
         return;
     };
+    flash_card(ui, sh, st, &root);
+    ui.add_space(6.0);
 
     if st.root.as_deref() != Some(root.as_path()) || st.kind != sh.cfg.kind() {
         st.kind = sh.cfg.kind();
@@ -330,6 +348,9 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             if ui.button(format!("Папка в {ed_name}")).clicked() {
                 sh.act(Act::OpenDirEditor(root.clone()));
             }
+            if !sh.cfg.profile().project {
+                return;
+            }
             ui.separator();
             let rebuild_lbl = if dirty {
                 "⟳ Пересобрать виртуальную плату (код изменён!)"
@@ -358,6 +379,10 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                 badge(ui, &p, "встроенная сборка", p.muted);
             }
         });
+        if !sh.cfg.profile().project {
+            hint(ui, &p, "Виртуальная плата исполняет проект БУ/БЗ и есть только у NUCLEO-H743ZI2; учебную плату собирайте и прошивайте картой выше.");
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
             let connected = sh.st.virtual_connected();
             if !connected && !sh.connected() && ui.add_enabled(sh.st.busy.is_none(), egui::Button::new("Подключить виртуальную плату")).clicked() {
@@ -426,6 +451,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     // Основная зона: слева список файлов, справа исходник (просмотр или правка)
     let avail_h = ui.available_height().max(320.0);
     let mut save_and_build = false;
+    let mut save_and_flash = false;
     let mut save_now = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) && st.draft.is_some();
     ui.horizontal_top(|ui| {
         ui.vertical(|ui| {
@@ -482,12 +508,21 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                             }
                             let connected = sh.st.virtual_connected();
                             let what = if connected { "💾 Сохранить, собрать и проверить" } else { "💾 Сохранить и пересобрать" };
-                            if ui.add_enabled(sh.st.busy.is_none(), egui::Button::new(what))
+                            if sh.cfg.profile().project && ui.add_enabled(sh.st.busy.is_none(), egui::Button::new(what))
                                 .on_hover_text("Сохранить и обновить виртуальную плату (с проверками, если она подключена)")
                                 .clicked()
                             {
                                 save_now = true;
                                 save_and_build = true;
+                            }
+                            if sh.cfg.kind().is_rust()
+                                && ui
+                                    .add_enabled(sh.st.busy.is_none(), egui::Button::new(format!("💾 Сохранить и прошить {}", sh.cfg.profile().short)))
+                                    .on_hover_text("Сохранить, собрать cargo и прошить выбранную плату по SWD со сверкой Flash")
+                                    .clicked()
+                            {
+                                save_now = true;
+                                save_and_flash = true;
                             }
                             let done = if is_dirty { "Отменить правки" } else { "Закончить правку" };
                             if ui.button(done).clicked() {
@@ -561,7 +596,11 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         });
     });
 
-    if save_now && st.save(&root) && save_and_build {
+    if save_now && save_and_flash && st.save(&root) {
+        st.flash_done = editor::src_mtime(&root, &sh.cfg);
+        st.flash_seen = None;
+        sh.job(flash_job(sh, &root, true));
+    } else if save_now && st.save(&root) && save_and_build {
         st.pending = false;
         st.disk_mtime = editor::src_mtime(&root, &sh.cfg);
         if sh.st.virtual_connected() {
@@ -646,5 +685,114 @@ fn edit_view(
                 .unwrap_or(1);
             out.response.context_menu(|ui| line_menu(ui, sh, rel, Some(cursor_line), false, req));
         });
+    });
+}
+
+fn flash_job(sh: &Shared, root: &Path, flash: bool) -> Job {
+    let kind = sh.cfg.kind();
+    let elf = sh.cfg.elf_for(root).unwrap_or_default();
+    Job::BuildFlash { fw_dir: root.to_path_buf(), kind, elf, ocd: sh.cfg.ocd.clone(), flash }
+}
+
+/// «Сборка и прошивка»: Rust-вариант — cargo и OpenOCD на выбранную плату, как в Pill Studio.
+fn flash_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, root: &Path) {
+    let p = sh.pal;
+    let pr = sh.cfg.profile();
+    let kind = sh.cfg.kind();
+    let idle = sh.st.busy.is_none();
+    card(ui, &p, &format!("Сборка и прошивка {}", pr.board), |ui| {
+        ui.set_min_width(ui.available_width());
+        if !kind.is_rust() {
+            para(
+                ui,
+                &p,
+                "Вид прошивки C (app/): в проекте нет полного образа с HAL и startup, его собирает CubeIDE. Из студии собирается и \
+                 проверяется виртуальная плата (ниже). Для настоящей платы выберите Rust-вариант:",
+            );
+            let kinds = crate::core::firmware::Source::open(root.to_path_buf()).map(|s| s.kinds).unwrap_or_default();
+            ui.horizontal_wrapped(|ui| {
+                for k in kinds.into_iter().filter(|k| k.is_rust()) {
+                    if ui.button(k.label()).clicked() {
+                        let mut c = sh.cfg.clone();
+                        c.fw_kind = k.id().into();
+                        sh.act(Act::SaveCfg(Box::new(c)));
+                    }
+                }
+            });
+            return;
+        }
+        // Автосборка и прошивка: исходники изменились и 1.5 с не менялись.
+        let stamp = editor::src_mtime(root, &sh.cfg);
+        if st.auto_flash {
+            if st.flash_seen.as_ref().is_none_or(|(s, _)| *s != stamp) {
+                st.flash_seen = Some((stamp, std::time::Instant::now()));
+            }
+            let settled = st.flash_seen.as_ref().is_some_and(|(_, t)| t.elapsed().as_millis() > 1500);
+            if stamp.is_some() && stamp != st.flash_done && settled && idle {
+                st.flash_done = stamp;
+                sh.job(flash_job(sh, root, true));
+            }
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(400));
+        }
+        ui.horizontal_wrapped(|ui| {
+            let go = egui::Button::new(RichText::new(format!("⚡ Собрать и прошить {}", pr.short)).strong().color(p.accent_fg)).fill(p.accent);
+            if ui
+                .add_enabled(idle, go)
+                .on_hover_text(format!(
+                    "cargo build --release в {} → OpenOCD program … verify reset ({}) → сверка Flash с ELF",
+                    kind.crate_dir().unwrap_or_default(),
+                    pr.ocd_target
+                ))
+                .clicked()
+            {
+                st.flash_done = stamp;
+                sh.job(flash_job(sh, root, true));
+            }
+            if ui.add_enabled(idle, egui::Button::new("Только собрать")).clicked() {
+                sh.job(flash_job(sh, root, false));
+            }
+            let r = ui
+                .checkbox(&mut st.auto_flash, "Автосборка и прошивка при сохранении")
+                .on_hover_text("После каждого сохранения (⌘S здесь или в редакторе) студия сама соберёт и прошьёт плату.");
+            if r.changed() && st.auto_flash {
+                // только сохранения с этого момента
+                st.flash_done = stamp;
+                st.flash_seen = None;
+            }
+        });
+        let swd = sh.st.swd.as_ref().filter(|s| !s.sim);
+        let chip = swd.and_then(|s| s.chip);
+        let line = match (swd, chip) {
+            (None, _) => format!("ST-Link не подключён — студия подключит его сама ({}).", pr.ocd_target),
+            (Some(_), Some(c)) if c == pr.id => format!("По SWD отвечает {} — можно прошивать.", pr.chip),
+            (Some(_), Some(c)) => format!("⚠ По SWD отвечает {}, а выбрана {}: прошивка будет отменена.", c.profile().board, pr.board),
+            (Some(_), None) => "SWD подключён, чип не опознан.".to_string(),
+        };
+        hint(ui, &p, &format!("{} · вариант «{}» · {}", line, kind.label(), sh.cfg.elf_for(root).map(|e| e.display().to_string()).unwrap_or_default()));
+        if let Some(job) = sh.st.busy.as_ref() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(job.as_str());
+            });
+        }
+        if let Some((ok, out)) = &sh.st.flash_run {
+            let (text, color) = match (ok, out.last()) {
+                (true, Some(last)) => (format!("✓ {last}"), p.ok),
+                (false, Some(last)) if idle => (format!("✕ {last}"), p.err),
+                _ => (String::new(), p.muted),
+            };
+            if !text.is_empty() {
+                ui.label(RichText::new(text).strong().color(color));
+            }
+            if out.len() > 1 {
+                ui.collapsing(format!("Вывод сборки и OpenOCD · {} строк", out.len()), |ui| {
+                    egui::ScrollArea::vertical().id_salt("flash_out").max_height(180.0).show(ui, |ui| {
+                        for l in out {
+                            ui.label(RichText::new(l).monospace().small().color(p.fg2));
+                        }
+                    });
+                });
+            }
+        }
     });
 }

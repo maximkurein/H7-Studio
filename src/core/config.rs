@@ -1,5 +1,6 @@
 //! Настройки студии: `~/.config/h7-studio/config.json` (Windows: %APPDATA%).
 
+use super::boards::{BoardId, Profile};
 use super::catalog::Role;
 use super::firmware::Kind;
 use super::openocd::OcdConfig;
@@ -10,6 +11,10 @@ use std::path::{Path, PathBuf};
 #[serde(default)]
 pub struct Config {
     pub dark: bool,
+    /// Выбранная плата: NUCLEO-H743ZI2 (основная) или NUCLEO-F767ZI (учебная).
+    pub board: BoardId,
+    /// Папка прошивки, вид и ELF другой платы — возвращаются при переключении.
+    pub other_boards: std::collections::BTreeMap<BoardId, BoardCfg>,
     /// Адреса настоящей платы по ролям (IP:порт).
     pub addr_bu: String,
     pub addr_bz: String,
@@ -74,7 +79,35 @@ pub struct Config {
     pub bridge_token: String,
 }
 
+/// То, что у каждой платы своё.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct BoardCfg {
+    pub fw_dir: String,
+    pub fw_kind: String,
+    pub elf_path: String,
+}
+
 impl Config {
+    pub fn profile(&self) -> &'static Profile {
+        self.board.profile()
+    }
+
+    /// Переключить плату: свои папка прошивки, вид и ELF, OpenOCD с целью этой платы.
+    pub fn switch_board(&mut self, to: BoardId) {
+        if to == self.board {
+            return;
+        }
+        let mine = BoardCfg { fw_dir: self.fw_dir.clone(), fw_kind: self.fw_kind.clone(), elf_path: self.elf_path.clone() };
+        self.other_boards.insert(self.board, mine);
+        let next = self.other_boards.remove(&to).unwrap_or_default();
+        self.fw_dir = next.fw_dir;
+        self.fw_kind = next.fw_kind;
+        self.elf_path = next.elf_path;
+        self.board = to;
+        self.ocd = self.ocd.with_target(to.profile().ocd_target);
+    }
+
     /// Адрес привязки и порты моста.
     pub fn bridge_spec(&self) -> (String, Vec<(Role, u16)>) {
         (
@@ -97,6 +130,8 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             dark: true,
+            board: BoardId::H743,
+            other_boards: Default::default(),
             addr_bu: format!("{}:{}", Role::Bu.ip(), Role::Bu.port()),
             addr_bz: format!("{}:{}", Role::Bz.ip(), Role::Bz.port()),
             addr_undef: format!("{}:{}", Role::Undefined.ip(), Role::Undefined.port()),
@@ -176,7 +211,7 @@ impl Config {
     /// ELF по умолчанию: заданный путь (относительный — от папки прошивки) или путь вида.
     pub fn elf_for(&self, fw_root: &Path) -> Option<PathBuf> {
         let given = self.elf_path.trim();
-        let rel = if given.is_empty() { self.kind().default_elf()? } else { given.to_string() };
+        let rel = if given.is_empty() { self.kind().elf_in(fw_root)? } else { given.to_string() };
         let p = PathBuf::from(rel);
         Some(if p.is_absolute() { p } else { fw_root.join(p) })
     }
@@ -220,6 +255,7 @@ mod tests {
         assert!(c.ocd.args.iter().any(|a| a == "target/stm32h7x.cfg"));
         let old: Config = serde_json::from_str(r#"{"dark":false}"#).unwrap();
         assert!(!old.dark && old.vboard_port == DEFAULT_PORT);
+        assert_eq!(old.board, BoardId::H743, "старый config.json — основная плата");
         assert!(old.trust_enabled, "старый config.json — экран подлинности виден");
         assert_eq!(old.kind(), Kind::parse(env!("H7_FW_KIND")).unwrap(), "старый config.json — вид из сборки");
         let rust: Config = serde_json::from_str(r#"{"fw_kind":"rust-async"}"#).unwrap();
@@ -232,5 +268,21 @@ mod tests {
         assert_eq!(c.elf_for(Path::new("/fw")), None);
         let abs = Config { elf_path: "/x/fw.elf".into(), ..c };
         assert_eq!(abs.elf_for(Path::new("/fw")).unwrap(), Path::new("/x/fw.elf"));
+    }
+
+    #[test]
+    fn each_board_keeps_its_own_firmware() {
+        let mut c = Config { fw_dir: "/fw/h743".into(), fw_kind: "rust-async".into(), ..Config::default() };
+        c.switch_board(BoardId::F767);
+        assert_eq!((c.board, c.fw_dir.as_str(), c.fw_kind.as_str()), (BoardId::F767, "", ""));
+        assert!(c.ocd.args.iter().any(|a| a == "target/stm32f7x.cfg"));
+        c.fw_dir = "/fw/f767".into();
+        let c2: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        let mut c = c2;
+        c.switch_board(BoardId::H743);
+        assert_eq!((c.fw_dir.as_str(), c.fw_kind.as_str()), ("/fw/h743", "rust-async"));
+        assert!(c.ocd.args.iter().any(|a| a == "target/stm32h7x.cfg"));
+        c.switch_board(BoardId::F767);
+        assert_eq!(c.fw_dir, "/fw/f767");
     }
 }

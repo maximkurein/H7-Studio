@@ -4,7 +4,6 @@
 
 use crate::app::{Act, Shared};
 use crate::core::editor;
-use crate::core::h743;
 use crate::widgets::*;
 use eframe::egui::{self, RichText};
 
@@ -31,15 +30,19 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             ui,
             &p,
             "Память и векторы",
-            "Распределение Flash/SRAM/MPU для STM32H743ZIT6 (ETH DMA в D2 SRAM, .noinit fault_record, RTC BKP0R) и таблица векторов NVIC.",
+            &if sh.cfg.profile().project {
+                "Распределение Flash/SRAM/MPU для STM32H743ZIT6 (ETH DMA в D2 SRAM, .noinit fault_record, RTC BKP0R) и таблица векторов NVIC.".to_string()
+            } else {
+                format!("Карта памяти {} и таблица векторов NVIC; по открытому ELF — секции и адреса старта.", sh.cfg.profile().chip)
+            },
         );
         super::image::bar(ui,sh);
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut st.tab, Tab::Map, "Карта памяти и секции");
             ui.selectable_value(&mut st.tab, Tab::Vectors, "Векторы прерываний (NVIC)");
             ui.selectable_value(&mut st.tab,Tab::Boot,"Старт и сброс");
-            ui.selectable_value(&mut st.tab,Tab::Reference,"Справочник H743");
-            if ui.button("Открыть fault_record.c в редакторе").clicked() {
+            ui.selectable_value(&mut st.tab, Tab::Reference, format!("Справочник {}", sh.cfg.profile().short));
+            if sh.cfg.profile().project && ui.button("Открыть fault_record.c в редакторе").clicked() {
                 sh.act(Act::OpenEditor("app/diag/fault_record.c".into(), Some("ugctl_fault_record".into())));
             }
         });
@@ -55,6 +58,11 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
 
 fn map_tab(ui: &mut egui::Ui, sh: &Shared) {
     let p = sh.pal;
+    let pr = sh.cfg.profile();
+    if !pr.project {
+        regions(ui, sh);
+        return;
+    }
 
     // Визуальные шкалы основных областей
     ui.columns(2, |cols| {
@@ -157,13 +165,20 @@ fn map_tab(ui: &mut egui::Ui, sh: &Shared) {
     });
 
     ui.add_space(8.0);
-    card(ui, &p, "Карта адресного пространства (RM0433)", |ui| {
+    regions(ui, sh);
+}
+
+fn regions(ui: &mut egui::Ui, sh: &Shared) {
+    let p = sh.pal;
+    let pr = sh.cfg.profile();
+    let rm = if pr.project { "RM0433" } else { "RM0410" };
+    card(ui, &p, &format!("Карта адресного пространства {} ({rm})", pr.chip), |ui| {
         egui::Grid::new("mem_regions").num_columns(5).spacing([14.0, 5.0]).striped(true).show(ui, |ui| {
             for h in ["Область", "Начало", "Размер", "Домен", "MPU"] {
                 ui.label(RichText::new(h).strong().color(p.fg2));
             }
             ui.end_row();
-            for r in h743::MEM_REGIONS {
+            for r in pr.mem {
                 ui.label(RichText::new(r.name).strong().color(p.tone(r.tone)));
                 ui.label(RichText::new(format!("0x{:08X}", r.start)).monospace());
                 ui.label(RichText::new(format!("{} КБ", r.size_kb)).monospace());
@@ -186,14 +201,15 @@ fn vectors_tab(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         );
     });
     ui.add_space(4.0);
-    card(ui, &p, "Таблица векторов Cortex-M7 / STM32H743 (VTOR = 0x0800_0000)", |ui| {
+    let pr = sh.cfg.profile();
+    card(ui, &p, &format!("Таблица векторов Cortex-M7 / {} (VTOR = 0x0800_0000)", pr.chip), |ui| {
         egui::Grid::new("vec_tbl").num_columns(6).spacing([12.0, 5.0]).striped(true).show(ui, |ui| {
             for h in ["IRQ", "Смещ.", "Вектор", "Приор.", "Назначение в прошивке", "Код"]
             {
                 ui.label(RichText::new(h).strong().color(p.fg2));
             }
             ui.end_row();
-            for v in h743::VECTORS {
+            for v in pr.vectors {
                 if st.only_used && !v.used {
                     continue;
                 }

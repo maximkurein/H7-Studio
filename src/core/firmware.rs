@@ -71,6 +71,21 @@ impl Kind {
     pub fn default_elf(self) -> Option<String> {
         self.variant().map(|v| format!("rust/{v}/target/thumbv7em-none-eabihf/release/ugctl-{v}"))
     }
+    /// ELF в конкретной папке прошивки: имя пакета из `Cargo.toml` (у F767ZI — `f767-superloop`,
+    /// `f767-async`), иначе `default_elf`.
+    pub fn elf_in(self, fw_dir: &Path) -> Option<String> {
+        let dir = self.crate_dir()?;
+        let name = fs::read_to_string(fw_dir.join(&dir).join("Cargo.toml")).ok().and_then(|s| {
+            s.lines().find_map(|l| {
+                let (k, v) = l.split_once('=')?;
+                (k.trim() == "name").then(|| v.trim().trim_matches('"').to_string())
+            })
+        });
+        match name {
+            Some(n) => Some(format!("{dir}/target/thumbv7em-none-eabihf/release/{n}")),
+            None => self.default_elf(),
+        }
+    }
     /// Есть ли в этой прошивке TCP-обмен nanopb (и мост UGCTL поверх него).
     pub fn has_exchange(self) -> bool {
         self == Kind::C
@@ -106,7 +121,8 @@ impl Source {
         let app = path.join("app");
         let mut kinds: Vec<Kind> =
             Kind::ALL.into_iter().filter(|k| k.is_rust() && path.join(k.crate_dir().unwrap()).join("Cargo.toml").is_file()).collect();
-        if app.join("app_main.c").is_file() {
+        // проект БУ/БЗ (app/) или обычный проект CubeIDE (Core/Src/main.c) — оба на C
+        if app.join("app_main.c").is_file() || path.join("Core/Src/main.c").is_file() {
             kinds.insert(0, Kind::C);
         }
         if kinds.is_empty() {
@@ -181,7 +197,8 @@ fn walk(dir: &Path, exts: &[&str]) -> Option<SystemTime> {
         .max()
 }
 
-pub fn discover(mut paths: Vec<PathBuf>, anchors: impl IntoIterator<Item = PathBuf>) -> Vec<Source> {
+/// Поиск папок прошивки с именами `names` (свои у каждой платы).
+pub fn discover_named(mut paths: Vec<PathBuf>, anchors: impl IntoIterator<Item = PathBuf>, names: &[&str]) -> Vec<Source> {
     let mut roots: Vec<PathBuf> =
         anchors.into_iter().flat_map(|p| p.ancestors().take(4).map(Path::to_path_buf).collect::<Vec<_>>()).collect();
     if let Some(home) = std::env::home_dir() {
@@ -193,7 +210,7 @@ pub fn discover(mut paths: Vec<PathBuf>, anchors: impl IntoIterator<Item = PathB
     for root in roots {
         paths.push(root.join("target/h7-firmware"));
         for parent in [&root, &root.join("ProjectSTM"), &root.join("ProjectSTM32")] {
-            for name in ["H743ZI2", "STM32H743"] {
+            for name in names {
                 paths.push(parent.join(name));
             }
         }
@@ -231,7 +248,7 @@ mod tests {
             fs::write(path.join("app/common/version.h"), format!("#define UGCTL_FW_VERSION_STR \"{version}\"\n"))
                 .unwrap();
         }
-        let found = discover(vec![older.clone()], [root.clone()])
+        let found = discover_named(vec![older.clone()], [root.clone()], &["H743ZI2", "STM32H743"])
             .into_iter()
             .map(|s| s.path)
             .filter(|p| p.starts_with(&root))
@@ -281,5 +298,18 @@ mod tests {
             Kind::RustAsync.default_elf().as_deref(),
             Some("rust/async/target/thumbv7em-none-eabihf/release/ugctl-async")
         );
+    }
+
+    #[test]
+    fn elf_name_comes_from_the_crate() {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("h7-elf-name-{}-{stamp}", std::process::id()));
+        fs::create_dir_all(root.join("rust/superloop")).unwrap();
+        fs::write(root.join("rust/superloop/Cargo.toml"), "[package]\nname = \"f767-superloop\"\n").unwrap();
+        let elf = Kind::RustSuperloop.elf_in(&root);
+        let other = Kind::RustAsync.elf_in(&root);
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(elf.as_deref(), Some("rust/superloop/target/thumbv7em-none-eabihf/release/f767-superloop"));
+        assert_eq!(other, Kind::RustAsync.default_elf());
     }
 }

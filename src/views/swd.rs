@@ -3,7 +3,7 @@
 //! дизассемблер + консоль OpenOCD, диагностика сбоя (CFSR/HFSR) и чтение регистров/адресов.
 
 use crate::app::{Act, Shared};
-use crate::core::catalog::{self, reg};
+use crate::core::catalog::reg;
 use crate::core::openocd::cfsr_ru;
 use crate::core::{editor, elf::Action};
 use crate::fmt::bin_groups;
@@ -396,7 +396,21 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     }
     if st.help {
         ui.add_space(6.0);
-        card(ui, &p, "Что такое SWD и как это работает на NUCLEO-H743ZI2", |ui| {
+        let pr = sh.cfg.profile();
+        card(ui, &p, &format!("Что такое SWD и как это работает на {}", pr.board), |ui| {
+            if !pr.project {
+                para(
+                    ui,
+                    &p,
+                    &format!(
+                        "SWD (Serial Wire Debug) — двухпроводной отладочный интерфейс ARM Cortex-M (SWDIO = PA13, SWCLK = PA14 + GND и NRST). \
+                         На {} встроенный {} подключён к USB CN1 и даёт SWD через OpenOCD ({}; TCL :6667, GDB :3333) и виртуальный COM-порт (USART3 PD8/PD9). \
+                         Регистры {} и GPIO читаются на лету без остановки ядра; светодиоды LD1 PB0, LD2 PB7, LD3 PB14 видны в GPIOB_ODR.",
+                        pr.board, pr.stlink, pr.ocd_target, pr.reset_reg.0
+                    ),
+                );
+                return;
+            }
             para(
                 ui,
                 &p,
@@ -456,11 +470,17 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                 badge(ui, &p, &lbl, col);
                 if let Some(id) = s.idcode {
                     let dev = id & 0xFFF;
-                    let ok = dev == reg::DEV_ID_H743;
+                    let pr = sh.cfg.profile();
+                    let ok = dev == pr.dev_id;
+                    let name = match s.chip {
+                        Some(c) if ok => format!(" · {}", c.profile().short),
+                        Some(c) => format!(" · {}, а выбрана {}", c.profile().short, pr.short),
+                        None => format!(" · не {}!", pr.short),
+                    };
                     badge(
                         ui,
                         &p,
-                        &format!("DEV_ID 0x{dev:03x}{}", if ok { " · H743" } else { " · не H743!" }),
+                        &format!("DEV_ID 0x{dev:03x}{name}"),
                         if ok { p.ok } else { p.err },
                     );
                 }
@@ -532,7 +552,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             hint(
                 ui,
                 &p,
-                "Не подключено. Подключите NUCLEO-H743ZI2 к USB ST-LINK (CN1) или нажмите «Симулятор». Если ST-Link молчит — включите «подключение под сбросом (NRST)» в Настройках.",
+                &format!("Не подключено. Подключите {} к USB ST-LINK (CN1) или нажмите «Симулятор». Если ST-Link молчит — включите «подключение под сбросом (NRST)» в Настройках.", sh.cfg.profile().board),
             );
         }
 
@@ -629,21 +649,21 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             ui.add(
                 egui::TextEdit::singleline(&mut st.mem_input)
                     .desired_width(240.0)
-                    .hint_text("0x580244D0 или RCC_RSR / GPIOG_IDR"),
+                    .hint_text(format!("0x{:08X} или {} / GPIOB_ODR", sh.cfg.profile().reset_reg.1, sh.cfg.profile().reset_reg.0)),
             );
-            let resolved = resolve_mem_target(&st.mem_input);
+            let pr = sh.cfg.profile();
+            let resolved = resolve_mem_target(pr, &st.mem_input);
             if ui.add_enabled(swd_connected && resolved.is_some(), egui::Button::new("Прочитать")).clicked() {
                 if let Some((lbl, addr)) = resolved {
                     sh.job(Job::SwdReadMem(lbl, addr, 1));
                 }
             }
-            for (name, addr) in [
-                ("RCC_RSR", reg::RCC_RSR),
-                ("GPIOG_IDR", reg::GPIOG_IDR),
-                ("GPIOF_ODR", reg::GPIOF_ODR),
-                ("SCB_VTOR", 0xE000_ED08),
-                ("SCB_CFSR", 0xE000_ED28),
-            ] {
+            let quick: Vec<(&str, u32)> = if pr.project {
+                vec![("RCC_RSR", reg::RCC_RSR), ("GPIOG_IDR", reg::GPIOG_IDR), ("GPIOF_ODR", reg::GPIOF_ODR)]
+            } else {
+                vec![(pr.reset_reg.0, pr.reset_reg.1), ("GPIOB_ODR", pr.odr('B')), ("GPIOC_IDR", pr.idr('C'))]
+            };
+            for (name, addr) in quick.into_iter().chain([("SCB_VTOR", 0xE000_ED08), ("SCB_CFSR", 0xE000_ED28)]) {
                 if ui.add_enabled(swd_connected, egui::Button::new(name).small()).clicked() {
                     st.mem_input = name.into();
                     sh.job(Job::SwdReadMem(name.into(), addr, 1));
@@ -894,7 +914,8 @@ fn registers_pane(ui: &mut egui::Ui, sh: &Shared, st: &St) {
             }
         });
 
-        card(&mut cols[1], &p, "Периферия STM32H743 и разбор", |ui| {
+        let pr = s.chip.unwrap_or(sh.cfg.board).profile();
+        card(&mut cols[1], &p, &format!("Периферия {} и разбор", pr.chip), |ui| {
             egui::Grid::new("per_regs").striped(true).num_columns(3).spacing([10.0, 4.0]).show(ui, |ui| {
                 for (name, addr, val) in &s.regs {
                     ui.label(RichText::new(name).small().color(p.fg2));
@@ -907,9 +928,9 @@ fn registers_pane(ui: &mut egui::Ui, sh: &Shared, st: &St) {
             });
             ui.add_space(6.0);
             let get = |a: u32| s.regs.iter().find(|r| r.1 == a).and_then(|r| r.2);
-            if let Some(rsr) = get(reg::RCC_RSR) {
-                ui.label(RichText::new("Причина сброса (RCC_RSR):").strong());
-                let reasons = catalog::rsr_reasons(rsr);
+            if let Some(rsr) = get(pr.reset_reg.1) {
+                ui.label(RichText::new(format!("Причина сброса ({}):", pr.reset_reg.0)).strong());
+                let reasons = pr.reset_reasons(rsr);
                 if reasons.is_empty() {
                     ui.label("флагов нет");
                 } else {
@@ -918,10 +939,19 @@ fn registers_pane(ui: &mut egui::Ui, sh: &Shared, st: &St) {
                     }
                 }
             }
-            if let Some(g) = get(reg::GPIOG_IDR) {
+            if let Some(b) = get(pr.odr('B')).filter(|_| !pr.project) {
+                for (name, port, bit) in pr.leds.iter().filter(|l| l.1 == 'B') {
+                    let _ = port;
+                    ui.label(format!("{name} = {}", if (b >> bit) & 1 == 1 { "горит" } else { "погашен" }));
+                }
+            }
+            if let Some(c) = get(pr.idr('C')).filter(|_| !pr.project) {
+                ui.label(format!("B1 USER (PC13) = {}", if (c >> 13) & 1 == 1 { "нажата" } else { "отпущена" }));
+            }
+            if let Some(g) = get(reg::GPIOG_IDR).filter(|_| pr.project) {
                 ui.label(format!("PG14 = {} → {}", (g >> 14) & 1, if (g >> 14) & 1 == 0 { "БУ" } else { "БЗ" }));
             }
-            if let Some(f) = get(reg::GPIOF_ODR) {
+            if let Some(f) = get(reg::GPIOF_ODR).filter(|_| pr.project) {
                 ui.label(RichText::new(format!("шина PF: {}", bin_groups(f & 0xFFFF, 16))).monospace().small());
             }
         });
@@ -1003,21 +1033,26 @@ fn parse_addr(s: &str) -> Option<u32> {
     }
 }
 
-fn resolve_mem_target(s: &str) -> Option<(String, u32)> {
+fn resolve_mem_target(pr: &crate::core::boards::Profile, s: &str) -> Option<(String, u32)> {
     let t = s.trim();
     if let Some(a) = parse_addr(t) {
         return Some((format!("0x{a:08x}"), a));
     }
     let up = t.to_ascii_uppercase();
+    // GPIOx_ODR / GPIOx_IDR любого порта A..K выбранной платы
+    if let Some(rest) = up.strip_prefix("GPIO") {
+        let mut it = rest.chars();
+        if let (Some(port @ 'A'..='K'), Some('_')) = (it.next(), it.next()) {
+            match it.as_str() {
+                "ODR" => return Some((up.clone(), pr.odr(port))),
+                "IDR" => return Some((up.clone(), pr.idr(port))),
+                _ => {}
+            }
+        }
+    }
     let table: &[(&str, u32)] = &[
-        ("DBGMCU_IDCODE", reg::DBGMCU_IDCODE),
-        ("RCC_RSR", reg::RCC_RSR),
-        ("GPIOB_ODR", reg::GPIOB_ODR),
-        ("GPIOE_ODR", reg::GPIOE_ODR),
-        ("GPIOF_IDR", reg::GPIOF_IDR),
-        ("GPIOF_ODR", reg::GPIOF_ODR),
-        ("GPIOG_IDR", reg::GPIOG_IDR),
-        ("GPIOG_ODR", reg::GPIOG_ODR),
+        ("DBGMCU_IDCODE", pr.idcode_addr),
+        (pr.reset_reg.0, pr.reset_reg.1),
         ("SCB_ICSR", 0xE000_ED04),
         ("SCB_VTOR", 0xE000_ED08),
         ("SCB_CFSR", 0xE000_ED28),

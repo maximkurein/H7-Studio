@@ -79,7 +79,24 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         st.draft = Some(sh.cfg.clone());
     }
     let d = st.draft.as_mut().unwrap();
-    card(ui, &p, "Плата", |ui| {
+    card(ui, &p, "Какая плата", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for b in crate::core::boards::BoardId::ALL {
+                let pr = b.profile();
+                let text = RichText::new(format!("{} · {}", pr.board, pr.role));
+                if ui.selectable_label(sh.cfg.board == b, text).on_hover_text(pr.chip).clicked() && sh.cfg.board != b {
+                    sh.act(Act::Board(b));
+                }
+            }
+        });
+        hint(
+            ui,
+            &p,
+            "Переключается сразу (как в шапке). У каждой платы своя папка прошивки, вид (C / Rust), ELF и цель OpenOCD; несохранённые правки на этом экране сбросятся.",
+        );
+    });
+    ui.add_space(8.0);
+    card(ui, &p, "Связь с платой (адреса БУ / БЗ)", |ui| {
         egui::Grid::new("s1").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
             ui.label("БУ (PG14 = 0)");
             ui.text_edit_singleline(&mut d.addr_bu);
@@ -162,8 +179,10 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             ui.add(egui::DragValue::new(&mut d.ocd.gdb_port).range(0..=65535));
             ui.end_row();
         });
-        if ui.button("Аргументы по умолчанию (ST-Link, stm32h7x)").clicked() {
-            st.args = OcdConfig::default().args.join(" ");
+        let target = d.profile().ocd_target;
+        let short = target.trim_start_matches("target/").trim_end_matches(".cfg");
+        if ui.button(format!("Аргументы по умолчанию (ST-Link, {short})")).clicked() {
+            st.args = OcdConfig::default().with_target(target).args.join(" ");
         }
     });
     ui.add_space(8.0);
@@ -206,7 +225,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                 if ui.selectable_label(auto, "Авто — самая свежая версия").clicked() {
                     d.fw_dir.clear();
                 }
-                for source in crate::core::editor::firmware_sources() {
+                for source in crate::core::editor::firmware_sources_for(d.board) {
                     let path = source.path.to_string_lossy();
                     if ui.selectable_label(d.fw_dir == path, firmware_label(&source)).clicked() {
                         d.fw_dir = path.into_owned();
@@ -238,9 +257,21 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                 );
             }
         } else if auto {
-            hint(ui, &p, "Исходники не найдены. Если в студию встроена прошивка, загрузится она.");
+            if d.board == crate::core::boards::BoardId::H743 {
+                hint(ui, &p, "Исходники не найдены. Если в студию встроена прошивка, загрузится она.");
+            } else {
+                hint(
+                    ui,
+                    &p,
+                    &format!(
+                        "Папка прошивки {} не найдена. Студия ищет {} в ~/Project и ~/Project/ProjectSTM; или укажите путь вручную (проект CubeIDE с Core/Src/main.c подойдёт).",
+                        d.profile().board,
+                        d.profile().fw_dirs.join(", ")
+                    ),
+                );
+            }
         } else {
-            ui.label(RichText::new("В указанной папке нет app/app_main.c и rust/<вариант>/Cargo.toml.").small().color(p.warn));
+            ui.label(RichText::new("В указанной папке нет app/app_main.c, Core/Src/main.c и rust/<вариант>/Cargo.toml.").small().color(p.warn));
         }
     });
     ui.add_space(8.0);

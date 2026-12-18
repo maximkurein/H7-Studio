@@ -480,7 +480,7 @@ pub fn rebuild_live_kind(fw_dir: &Path, kind: Kind, pg14: Pg14) -> Result<Reload
     }
 }
 
-fn cargo_bin() -> PathBuf {
+pub fn cargo_bin() -> PathBuf {
     if let Some(c) = std::env::var_os("CARGO").map(PathBuf::from).filter(|p| p.is_file()) {
         return c;
     }

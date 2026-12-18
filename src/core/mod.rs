@@ -2,12 +2,14 @@
 //! трасса команд в исходниках и справочная модель STM32H743.
 
 pub mod blockinfo;
+pub mod boards;
 pub mod bridge;
 pub mod catalog;
 pub mod client;
 pub mod config;
 pub mod editor;
 pub mod editors;
+pub mod f767;
 pub mod firmware;
 pub mod frame;
 pub mod fwlog;
