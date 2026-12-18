@@ -96,6 +96,8 @@ pub struct SwdView {
     pub mem_probe: Option<(String, u32, Vec<u32>)>,
     pub console: Vec<String>,
     pub log: Vec<String>,
+    /// Flash, сверенная с проверенным подписанным пакетом: (отпечаток пакета, итог).
+    pub signed: Option<([u8; 32], crate::fwtrust::OnBoard)>,
 }
 
 /// Качество связи с платой с момента подключения.
@@ -351,6 +353,8 @@ pub enum Job {
     SwdCmd(&'static str),
     Image(Option<(std::path::PathBuf, std::path::PathBuf)>),
     Verify,
+    /// Сверить Flash платы с проверенным подписанным пакетом: (адрес, байты, отпечаток пакета).
+    VerifySigned(u32, std::sync::Arc<[u8]>, [u8; 32]),
     Vectors,
     SourceStep(elf::Action),
     SwdStep,
@@ -741,6 +745,21 @@ impl Io {
         Ok((base, o.read_words(base, 166)?))
     }
 
+    /// Только чтение: Flash по SWD против байтов проверенного пакета.
+    fn signed_readback(&mut self, base: u32, image: &[u8]) -> crate::fwtrust::OnBoard {
+        use crate::fwtrust::OnBoard;
+        let Some(o) = self.ocd.as_mut() else { return OnBoard::Unread("нужен ST-Link и настоящая плата".into()) };
+        match o.read_words(reg::DBGMCU_IDCODE, 1) {
+            Ok(w) if w[0] & 0xfff == reg::DEV_ID_H743 => {}
+            Ok(_) => return OnBoard::Unread("по SWD отвечает не STM32H743".into()),
+            Err(e) => return OnBoard::Unread(e),
+        }
+        crate::fwtrust::compare_flash(image, base, |addr, len| {
+            let words = o.read_words(addr, len.div_ceil(4) as u32)?;
+            Ok(words.iter().flat_map(|w| w.to_le_bytes()).take(len).collect())
+        })
+    }
+
     fn image_job(&mut self, action: Option<elf::Action>) -> Result<(), String> {
         let img = {
             let st = self.st.lock().unwrap_or_else(|e| e.into_inner());
@@ -996,6 +1015,22 @@ impl Io {
                     }
                     self.toast(Tone::Err, e);
                 }
+                self.busy(None);
+            }
+            Job::VerifySigned(base, image, evidence) => {
+                self.busy(Some("Сверка с подписанным пакетом"));
+                let result = self.signed_readback(base, &image);
+                let (tone, msg) = match &result {
+                    crate::fwtrust::OnBoard::Genuine { bytes } => (Tone::Ok, format!("На плате подлинное ПО: {bytes} Б совпадают с подписанным образом")),
+                    crate::fwtrust::OnBoard::Other { at } => (Tone::Warn, format!("На плате другое ПО: отличие от подписанного образа с 0x{at:08X}")),
+                    crate::fwtrust::OnBoard::Unread(e) => (Tone::Err, format!("Сверка не состоялась: {e}")),
+                };
+                self.edit(|st| {
+                    if let Some(s) = &mut st.swd {
+                        s.signed = Some((evidence, result));
+                    }
+                });
+                self.toast(tone, msg);
                 self.busy(None);
             }
             Job::Vectors => {

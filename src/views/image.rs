@@ -48,7 +48,7 @@ pub fn bar(ui: &mut egui::Ui, sh: &Shared) {
                 sh.job(Job::Verify)
             }
             match sh.st.swd.as_ref().and_then(|s| s.verified.as_ref()) {
-                Some(Ok(n)) => ui.colored_label(sh.pal.ok, format!("Flash совпадает · {n} Б")),
+                Some(Ok(n)) => ui.colored_label(sh.pal.ok, format!("Flash = локальный ELF · {n} Б")).on_hover_text("Сборка разработчика: подпись не проверялась. Подлинность — экран «Подлинность ПО»."),
                 Some(Err(e)) => ui.colored_label(sh.pal.err, e),
                 None => ui.colored_label(sh.pal.muted, "Flash не сверена"),
             };

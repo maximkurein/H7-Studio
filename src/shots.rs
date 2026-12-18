@@ -6,9 +6,12 @@ use crate::app::{View, NAV};
 use eframe::egui::{self, ColorImage};
 use std::path::PathBuf;
 
+/// `APP_SHOTS_ONLY=Trust` — снять только этот экран (имя варианта `View`).
 fn steps() -> Vec<(View, bool)> {
-    let mut v: Vec<_> = NAV.iter().map(|n| (n.0, true)).collect();
-    v.extend(NAV.iter().map(|n| (n.0, false)));
+    let only = std::env::var("APP_SHOTS_ONLY").ok();
+    let pick = |v: &View| only.as_ref().is_none_or(|o| *o == format!("{v:?}"));
+    let mut v: Vec<_> = NAV.iter().filter(|n| pick(&n.0)).map(|n| (n.0, true)).collect();
+    v.extend(NAV.iter().filter(|n| pick(&n.0)).map(|n| (n.0, false)));
     v
 }
 

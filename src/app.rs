@@ -34,6 +34,7 @@ pub enum View {
     Log,
     Checks,
     Swd,
+    Trust,
     Settings,
 }
 
@@ -44,6 +45,7 @@ pub const NAV: &[(View, &str, &str, &str)] = &[
     (View::State, "◔", "Состояние", "лампочки BLOCK_STATE, датчики с графиками, события"),
     (View::Exchange, "⇄", "Журнал", "команды студии и UGCTL, лог платы, разбор байтов"),
     (View::Scope, "∿", "Осциллограф", "измерения, события, триггеры и сравнение сеансов"),
+    (View::Trust, "✔", "Подлинность ПО", "подписанный пакет: подлинное / ошибочное / подделка и сверка Flash платы"),
     (View::Devices, "☷", "Устройства", "READ / WRITE по каждому устройству роли"),
     (View::Checks, "✓", "Проверки", "шаги START.md автоматически"),
     (View::Role, "⇅", "Роль и перемычка", "PG14, DD25, адреса БУ / БЗ / UNDEFINED"),
@@ -60,7 +62,7 @@ pub const NAV: &[(View, &str, &str, &str)] = &[
 ];
 
 /// Рабочие экраны — всегда на виду; остальное — в свёрнутом разделе «Инженерам».
-const PRIMARY: usize = 5;
+const PRIMARY: usize = 6;
 
 pub enum Act {
     Job(Box<Job>),
@@ -149,6 +151,7 @@ pub struct ViewState {
     pub settings: views::settings::St,
     pub role: views::role::St,
     pub swd: views::swd::St,
+    pub trust: views::trust::St,
 }
 
 struct ToastMsg {
@@ -253,7 +256,15 @@ impl App {
                 armed_link: None,
                 acts: RefCell::new(vec![]),
             },
-            vs: ViewState::default(),
+            vs: ViewState {
+                // APP_SHOTS_TRUST=<пакет>::<ключ> — снимок экрана «Подлинность ПО» с проверенным пакетом.
+                trust: std::env::var("APP_SHOTS_TRUST")
+                    .ok()
+                    .filter(|_| shots.is_some())
+                    .and_then(|v| v.split_once("::").map(|(p, k)| views::trust::St::seeded(p, k)))
+                    .unwrap_or_default(),
+                ..ViewState::default()
+            },
             worker,
             toasts: vec![],
             shots,
@@ -625,6 +636,7 @@ impl eframe::App for App {
                     View::Log => views::log::show(ui, sh, &mut vs.log),
                     View::Checks => views::checks::show(ui, sh),
                     View::Swd => views::swd::show(ui, sh, &mut vs.swd),
+                    View::Trust => views::trust::show(ui, sh, &mut vs.trust),
                     View::Settings => views::settings::show(ui, sh, &mut vs.settings),
                 });
             });
