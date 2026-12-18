@@ -39,7 +39,7 @@ impl Kind {
     }
     pub fn label(self) -> &'static str {
         match self {
-            Kind::C => "C (app/)",
+            Kind::C => "C (CubeMX)",
             Kind::RustSuperloop => "Rust · суперцикл",
             Kind::RustAsync => "Rust · Embassy",
         }
@@ -71,9 +71,19 @@ impl Kind {
     pub fn default_elf(self) -> Option<String> {
         self.variant().map(|v| format!("rust/{v}/target/thumbv7em-none-eabihf/release/ugctl-{v}"))
     }
+    /// Главный исходник в конкретной папке: у C-проекта CubeMX с Makefile — `Core/Src/main.c`.
+    pub fn main_in(self, fw_dir: &Path) -> String {
+        if self == Kind::C && make_target(fw_dir).is_some() {
+            return "Core/Src/main.c".into();
+        }
+        self.main_file().into()
+    }
     /// ELF в конкретной папке прошивки: имя пакета из `Cargo.toml` (у F767ZI — `f767-superloop`,
-    /// `f767-async`), иначе `default_elf`.
+    /// `f767-async`), иначе `default_elf`. У C-проекта с Makefile — `build/<TARGET>.elf`.
     pub fn elf_in(self, fw_dir: &Path) -> Option<String> {
+        if self == Kind::C {
+            return make_target(fw_dir).map(|t| format!("build/{t}.elf"));
+        }
         let dir = self.crate_dir()?;
         let name = fs::read_to_string(fw_dir.join(&dir).join("Cargo.toml")).ok().and_then(|s| {
             s.lines().find_map(|l| {
@@ -167,7 +177,26 @@ pub fn rust_version(fw_dir: &Path, kind: Kind) -> Option<String> {
 
 /// Последнее изменение исходников выбранного вида (мкс от эпохи): `app/**/*.{c,h}` для C,
 /// `rust/<вариант>`, `rust/ugctl-core`, `rust/h7-diag` (`*.rs`, `Cargo.toml`) для Rust.
+/// C-проект CubeMX / CubeIDE, который студия собирает сама: `Core/Src/main.c`, своего `app/` нет,
+/// в `Makefile` есть `TARGET := имя` (ELF — `build/имя.elf`). Так устроен C + FreeRTOS у F767ZI.
+pub fn make_target(fw_dir: &Path) -> Option<String> {
+    if !fw_dir.join("Core/Src/main.c").is_file() || fw_dir.join("app/app_main.c").is_file() {
+        return None;
+    }
+    let mk = fs::read_to_string(fw_dir.join("Makefile")).ok()?;
+    mk.lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(":=").or_else(|| l.split_once('='))?;
+            (k.trim() == "TARGET").then(|| v.trim().to_string())
+        })
+        .filter(|t| !t.is_empty() && !t.contains(['$', ' ', '/']))
+}
+
 pub fn latest_src_mtime(fw_dir: &Path, kind: Kind) -> Option<u64> {
+    if kind == Kind::C && make_target(fw_dir).is_some() {
+        let t = walk(&fw_dir.join("Core"), &["c", "h", "s"])?;
+        return u64::try_from(t.duration_since(UNIX_EPOCH).ok()?.as_micros()).ok();
+    }
     let Some(variant) = kind.crate_dir() else { return latest_app_mtime(fw_dir) };
     let dirs = [variant, "rust/ugctl-core".into(), "rust/h7-diag".into()];
     let t = dirs.iter().filter_map(|d| walk(&fw_dir.join(d), &["rs", "toml", "x"])).max()?;
@@ -235,6 +264,26 @@ pub fn latest_app_mtime(fw_dir: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cubemx_project_with_makefile_builds_in_the_studio() {
+        let d = std::env::temp_dir().join(format!("h7-make-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("Core/Src")).unwrap();
+        fs::write(d.join("Core/Src/main.c"), "int main(void){}").unwrap();
+        assert_eq!(make_target(&d), None, "без Makefile собирает CubeIDE");
+        fs::write(d.join("Makefile"), "# x\nTARGET  := f767-freertos\nBUILD := build\n").unwrap();
+        assert_eq!(make_target(&d).as_deref(), Some("f767-freertos"));
+        assert_eq!(Kind::C.elf_in(&d).as_deref(), Some("build/f767-freertos.elf"));
+        assert_eq!(Kind::C.main_in(&d), "Core/Src/main.c");
+        assert!(latest_src_mtime(&d, Kind::C).is_some());
+        // проект БУ/БЗ (app/) остаётся за CubeIDE и виртуальной платой
+        fs::create_dir_all(d.join("app")).unwrap();
+        fs::write(d.join("app/app_main.c"), "").unwrap();
+        assert_eq!(make_target(&d), None);
+        assert_eq!(Kind::C.main_in(&d), "app/app_main.c");
+        let _ = fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn finds_both_project_layouts_and_sorts_firmware_versions_numerically() {

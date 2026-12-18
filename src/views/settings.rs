@@ -244,7 +244,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                     RichText::new(format!(
                         "В этой папке нет вида «{}»: нужен {}.",
                         kind.label(),
-                        if kind.is_rust() { format!("{}/Cargo.toml", kind.crate_dir().unwrap_or_default()) } else { "app/app_main.c".into() }
+                        if kind.is_rust() { format!("{}/Cargo.toml", kind.crate_dir().unwrap_or_default()) } else { "app/app_main.c или Core/Src/main.c".into() }
                     ))
                     .small()
                     .color(p.warn),

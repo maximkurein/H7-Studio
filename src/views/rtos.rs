@@ -35,6 +35,14 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                 if ui.button("Открыть rust/h7-diag в редакторе").clicked() {
                     sh.act(Act::OpenEditor("rust/h7-diag/src/lib.rs".into(), Some("pub struct H7Diag".into())));
                 }
+            } else if crate::core::editor::resolve_fw_dir(&sh.cfg).and_then(|d| crate::core::firmware::make_target(&d)).is_some() {
+                // C + FreeRTOS в раскладке CubeMX (учебная F767ZI)
+                if ui.button("Открыть Core/Src/freertos.c в редакторе").clicked() {
+                    sh.act(Act::OpenEditor("Core/Src/freertos.c".into(), Some("MX_FREERTOS_Init".into())));
+                }
+                if ui.button("Открыть Core/Src/main.c в редакторе").clicked() {
+                    sh.act(Act::OpenEditor("Core/Src/main.c".into(), Some("SystemClock_Config".into())));
+                }
             } else {
             if ui.button("Открыть main_template_freertos.c в редакторе").clicked() {
                 sh.act(Act::OpenEditor("tools/main_template_freertos.c".into(), Some("osThreadNew".into())));

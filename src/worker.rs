@@ -833,27 +833,38 @@ impl Io {
     ) -> Result<String, String> {
         let p = self.board.profile();
         self.edit(|st| st.flash_run = Some((false, vec![])));
-        let Some(dir) = kind.crate_dir() else {
+        let cargo = crate::core::vboard::cargo_bin();
+        // Приложение из Finder получает урезанный PATH: добавляем cargo и arm-none-eabi-gcc (Homebrew, Arm GNU Toolchain).
+        let mut dirs: Vec<std::path::PathBuf> = cargo.parent().map(|b| vec![b.to_path_buf()]).unwrap_or_default();
+        dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(std::path::PathBuf::from));
+        if let Ok(rd) = std::fs::read_dir("/Applications/ArmGNUToolchain") {
+            dirs.extend(rd.flatten().map(|e| e.path().join("arm-none-eabi/bin")));
+        }
+        dirs.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+        let mut cmd = if let Some(dir) = kind.crate_dir() {
+            self.busy(Some("cargo build --release"));
+            let mut c = std::process::Command::new(&cargo);
+            c.current_dir(fw_dir.join(dir)).args(["build", "--release", "--color", "never"]);
+            c
+        } else if crate::core::firmware::make_target(fw_dir).is_some() {
+            self.busy(Some("make (C + FreeRTOS)"));
+            let mut c = std::process::Command::new("make");
+            let jobs = std::thread::available_parallelism().map_or(4, |n| n.get());
+            c.current_dir(fw_dir).arg(format!("-j{jobs}"));
+            c
+        } else {
             return Err("У C-проекта нет полного образа для прошивки из студии: соберите его в CubeIDE или выберите вид Rust".into());
         };
-        let crate_dir = fw_dir.join(dir);
-        self.busy(Some("cargo build --release"));
-        let cargo = crate::core::vboard::cargo_bin();
-        let mut cmd = std::process::Command::new(&cargo);
-        cmd.current_dir(&crate_dir).args(["build", "--release", "--color", "never"]);
-        if let Some(bin) = cargo.parent() {
-            let path = std::env::var_os("PATH").unwrap_or_default();
-            let mut dirs = vec![bin.to_path_buf()];
-            dirs.extend(std::env::split_paths(&path));
-            if let Ok(joined) = std::env::join_paths(dirs) {
-                cmd.env("PATH", joined);
-            }
+        if let Ok(joined) = std::env::join_paths(dirs) {
+            cmd.env("PATH", joined);
         }
         for var in ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_WRAPPER"] {
             cmd.env_remove(var);
         }
-        let out = cmd.output().map_err(|e| format!("cargo: {e}"))?;
-        let text = String::from_utf8_lossy(&out.stderr).into_owned();
+        let out = cmd.output().map_err(|e| format!("сборка: {e}"))?;
+        // cargo пишет ход сборки в stderr, make — в stdout (а ошибки компилятора в stderr)
+        let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&out.stderr));
         let tail: Vec<String> = text.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().map(str::to_string).collect();
         self.edit(|st| st.flash_run = Some((false, tail)));
         if !out.status.success() {

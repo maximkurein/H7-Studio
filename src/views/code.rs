@@ -233,6 +233,18 @@ impl St {
                     self.files.push(extra.to_string());
                 }
             }
+        } else if crate::core::firmware::make_target(root).is_some() {
+            // C + FreeRTOS по раскладке CubeMX: свой код в Core/, HAL и ядро — библиотеки
+            walk(root, &root.join("Core"), &mut self.files);
+            if let Ok(rd) = std::fs::read_dir(root) {
+                let mut top: Vec<String> = rd
+                    .flatten()
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .filter(|n| n == "Makefile" || n.ends_with(".ioc") || n.ends_with(".ld"))
+                    .collect();
+                top.sort();
+                self.files.extend(top);
+            }
         } else {
             walk(root, &root.join("app"), &mut self.files);
         }
@@ -249,8 +261,8 @@ impl St {
         }
         self.root = Some(root.to_path_buf());
         if self.selected.is_none() {
-            let main = self.kind.main_file();
-            let first = self.files.iter().find(|f| f.ends_with("dispatch.c") || *f == main).or_else(|| self.files.first());
+            let main = self.kind.main_in(root);
+            let first = self.files.iter().find(|f| f.ends_with("dispatch.c") || **f == main).or_else(|| self.files.first());
             if let Some(first) = first {
                 let f = first.clone();
                 self.selected = Some(f.clone());
@@ -702,7 +714,8 @@ fn flash_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, root: &Path) {
     let idle = sh.st.busy.is_none();
     card(ui, &p, &format!("Сборка и прошивка {}", pr.board), |ui| {
         ui.set_min_width(ui.available_width());
-        if !kind.is_rust() {
+        let make = crate::core::firmware::make_target(root);
+        if !kind.is_rust() && make.is_none() {
             para(
                 ui,
                 &p,
@@ -738,11 +751,17 @@ fn flash_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, root: &Path) {
             let go = egui::Button::new(RichText::new(format!("⚡ Собрать и прошить {}", pr.short)).strong().color(p.accent_fg)).fill(p.accent);
             if ui
                 .add_enabled(idle, go)
-                .on_hover_text(format!(
-                    "cargo build --release в {} → OpenOCD program … verify reset ({}) → сверка Flash с ELF",
-                    kind.crate_dir().unwrap_or_default(),
-                    pr.ocd_target
-                ))
+                .on_hover_text(match &make {
+                    Some(t) if !kind.is_rust() => format!(
+                        "make → build/{t}.elf → OpenOCD program … verify reset ({}) → сверка Flash с ELF",
+                        pr.ocd_target
+                    ),
+                    _ => format!(
+                        "cargo build --release в {} → OpenOCD program … verify reset ({}) → сверка Flash с ELF",
+                        kind.crate_dir().unwrap_or_default(),
+                        pr.ocd_target
+                    ),
+                })
                 .clicked()
             {
                 st.flash_done = stamp;

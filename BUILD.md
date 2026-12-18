@@ -100,7 +100,7 @@ powershell -ExecutionPolicy Bypass -File .\build_windows.ps1 -FwDir "C:\путь
 Скрипт прогоняет `cargo test --locked`, собирает `--release`, упаковывает portable `.zip`, формирует `target\icon.ico` из `assets/icon.png`, вызывает `ISCC.exe` по [`installer.iss`](installer.iss) и считает SHA-256:
 
 ```text
-release\v1.11.0\
+release\v1.12.0\
   H7-Studio-v1.11.0-windows-x64-setup.exe   установщик (в %LOCALAPPDATA%\Programs\H7 Studio, без прав администратора)
   H7-Studio-v1.11.0-windows-x64.zip         та же программа без установки
   checksum-windows.txt                     контрольные суммы SHA-256
