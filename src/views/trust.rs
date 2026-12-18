@@ -122,6 +122,8 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         "Подлинность ПО",
         &format!("NUCLEO-H743ZI2 (STM32H743ZIT6) · вариант прошивки из настроек: {}", kind.label()),
     );
+    trust_view::help_button(ui, &p);
+    ui.add_space(6.0);
     trust_view::package_banner(ui, &p, st.result.as_ref());
     if let Some(b) = on_board {
         ui.add_space(6.0);
