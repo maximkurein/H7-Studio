@@ -1,4 +1,4 @@
-#![allow(dead_code)] // общая палитра с Pill Studio
+#![allow(dead_code)] // общий файл с Pill Studio
 //! Colour tokens and egui style. Template from DigiPot Studio: replace the hex
 //! values in LIGHT/DARK with the CSS variables of the web UI (same names help).
 
@@ -61,16 +61,16 @@ pub const LIGHT: Pal = Pal {
 
 pub const DARK: Pal = Pal {
     dark: true,
-    bg: hex(0x090c12),
-    bg2: hex(0x0c1018),
-    panel: hex(0x10151f),
-    panel2: hex(0x141a26),
-    panel3: hex(0x1a2130),
-    line: hex(0x222b3b),
-    line2: hex(0x2d384b),
+    bg: hex(0x0d1119),
+    bg2: hex(0x090c13),
+    panel: hex(0x141a25),
+    panel2: hex(0x181f2c),
+    panel3: hex(0x202938),
+    line: hex(0x273144),
+    line2: hex(0x3a475e),
     fg: hex(0xe8edf5),
     fg2: hex(0xb6c1d3),
-    muted: hex(0x7d8aa0),
+    muted: hex(0x8996ac),
     sig: hex(0xfbbf24),
     clk: hex(0x22d3ee),
     refc: hex(0xa78bfa),
@@ -123,34 +123,37 @@ pub fn apply(ctx: &egui::Context, p: &Pal) {
     let mut v = if p.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
     v.panel_fill = p.bg;
     v.window_fill = p.panel;
-    v.extreme_bg_color = p.panel2;
+    // text fields: sunk below the card, so they read as something to type into
+    v.extreme_bg_color = if p.dark { p.bg2 } else { p.panel2 };
     v.faint_bg_color = p.panel2;
     v.code_bg_color = p.panel3;
-    v.window_stroke = Stroke::new(1.0_f32, p.line);
-    v.override_text_color = Some(p.fg);
+    v.window_stroke = Stroke::new(1.0, p.line);
+    // no override_text_color: it would paint field hints like entered text
+    v.weak_text_color = Some(p.muted);
     v.hyperlink_color = p.accent;
     v.selection.bg_fill = mix(p.accent, 35.0, p.panel);
-    v.selection.stroke = Stroke::new(1.0_f32, p.fg);
+    v.selection.stroke = Stroke::new(1.0, p.fg);
     v.slider_trailing_fill = true;
     v.warn_fg_color = p.warn;
     v.error_fg_color = p.err;
-    let r = CornerRadius::same(7);
+    // 5, not more: check boxes share this radius and must not look like radio buttons
+    let r = CornerRadius::same(5);
     for (w, fill, stroke) in [
         (&mut v.widgets.noninteractive, p.panel, p.line),
-        (&mut v.widgets.inactive, p.panel3, p.line),
-        (&mut v.widgets.hovered, p.panel3, p.line2),
+        (&mut v.widgets.inactive, p.panel3, p.line2),
+        (&mut v.widgets.hovered, mix(p.accent, 14.0, p.panel3), p.accent),
         (&mut v.widgets.active, p.panel3, p.accent),
         (&mut v.widgets.open, p.panel3, p.line2),
     ] {
         w.bg_fill = fill;
         w.weak_bg_fill = fill;
-        w.bg_stroke = Stroke::new(1.0_f32, stroke);
+        w.bg_stroke = Stroke::new(1.0, stroke);
         w.corner_radius = r;
     }
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.fg2);
-    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.fg);
-    v.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, p.fg);
-    v.widgets.active.fg_stroke = Stroke::new(2.0_f32, p.fg);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.fg);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0, p.fg);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.5, p.fg);
+    v.widgets.active.fg_stroke = Stroke::new(2.0, p.fg);
     v.window_corner_radius = CornerRadius::same(12);
     // The app picks its own theme; don't follow the OS (that would swap in
     // egui's stock style for the other theme).
@@ -159,24 +162,34 @@ pub fn apply(ctx: &egui::Context, p: &Pal) {
     ctx.set_visuals_of(egui::Theme::Light, v);
 
     ctx.all_styles_mut(|s| {
-        s.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        s.spacing.button_padding = egui::vec2(9.0, 4.0);
-        s.spacing.interact_size.y = 26.0;
+        s.spacing.item_spacing = egui::vec2(8.0, 7.0);
+        s.spacing.button_padding = egui::vec2(10.0, 4.0);
+        s.spacing.interact_size.y = 27.0;
+        s.spacing.icon_width = 16.0;
+        s.spacing.icon_width_inner = 9.0;
         s.text_styles = [
             (TextStyle::Heading, FontId::new(20.0, FontFamily::Proportional)),
-            (TextStyle::Body, FontId::new(13.0, FontFamily::Proportional)),
-            (TextStyle::Button, FontId::new(12.5, FontFamily::Proportional)),
-            (TextStyle::Small, FontId::new(11.0, FontFamily::Proportional)),
+            (TextStyle::Body, FontId::new(13.5, FontFamily::Proportional)),
+            (TextStyle::Button, FontId::new(13.0, FontFamily::Proportional)),
+            (TextStyle::Small, FontId::new(11.5, FontFamily::Proportional)),
             (TextStyle::Monospace, FontId::new(12.0, FontFamily::Monospace)),
         ]
         .into();
     });
 }
 
-/// Fonts: egui defaults plus a system font with wide Unicode coverage
+/// Fonts: the system interface font first (egui's own is a light weight, hard
+/// to read in small sizes), then egui defaults plus a system font with wide Unicode coverage
 /// (Cyrillic, ≤ ≈ ≠ → ✓ · −) as fallback, so no glyph shows as a box.
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
+    for path in ["/System/Library/Fonts/SFNS.ttf", "C:\\Windows\\Fonts\\segoeui.ttf"] {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert("interface".into(), egui::FontData::from_owned(bytes).into());
+            fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "interface".into());
+            break;
+        }
+    }
     let candidates: &[&str] = &[
         "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
         "/Library/Fonts/Arial Unicode.ttf",

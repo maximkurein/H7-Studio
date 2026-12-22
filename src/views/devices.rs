@@ -28,7 +28,7 @@ impl Default for St {
 pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     super::no_exchange(ui, &sh.pal, sh.cfg.kind());
     let p = sh.pal;
-    h1(
+    crate::kit::title(
         ui,
         &p,
         "Устройства",
@@ -39,8 +39,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         return;
     }
     ui.horizontal(|ui| {
-        ui.label("Поиск:");
-        ui.text_edit_singleline(&mut st.filter);
+        ui.add(line_edit(&mut st.filter).hint_text("поиск: attenuator, bu_…"));
         if ui.button("⟳ GetDevices").clicked() {
             sh.job(Job::Devices);
         }
@@ -55,7 +54,9 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     }
     ui.columns(2, |c| {
         card(&mut c[0], &p, "", |ui| {
-            egui::ScrollArea::vertical().id_salt("devlist").max_height(560.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("devlist").max_height(620.0).show(ui, |ui| {
+                ui.spacing_mut().interact_size.y = 0.0;
+                ui.spacing_mut().item_spacing.y = 2.0;
                 for (g, ids) in &groups {
                     ui.label(RichText::new(*g).strong().color(p.fg2));
                     for id in ids {
@@ -121,7 +122,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                         }
                         _ => {
                             ui.label("generic_payload, hex:");
-                            ui.add(egui::TextEdit::singleline(&mut st.hex).desired_width(180.0).hint_text("01 или 00 0a"));
+                            ui.add(line_edit(&mut st.hex).desired_width(180.0).hint_text("01 или 00 0a"));
                             frame::parse_hex(&st.hex).ok().map(pb::Payload::Generic)
                         }
                     };

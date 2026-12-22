@@ -1,36 +1,37 @@
 //! Обход экранов для визуальной проверки: `APP_SHOTS=<папка> h7-studio` проходит все
 //! экраны (тёмная, затем светлая тема), сохраняет `NN_name.bmp` и закрывает окно.
-//! Данные — виртуальная плата.
+//! Данные — виртуальная плата; `APP_SHOTS_OFFLINE=1` — без платы, `APP_ZOOM=1.3` — как в узком окне.
 
-use crate::app::{View, NAV};
+use crate::app::View;
 use eframe::egui::{self, ColorImage};
 use std::path::PathBuf;
 
 /// `APP_SHOTS_ONLY=Trust` — снять только этот экран (имя варианта `View`).
-fn steps() -> Vec<(View, bool)> {
+fn steps(views: &[View]) -> Vec<(View, bool)> {
     let only = std::env::var("APP_SHOTS_ONLY").ok();
     let pick = |v: &View| only.as_ref().is_none_or(|o| *o == format!("{v:?}"));
-    let mut v: Vec<_> = NAV.iter().filter(|n| pick(&n.0)).map(|n| (n.0, true)).collect();
-    v.extend(NAV.iter().filter(|n| pick(&n.0)).map(|n| (n.0, false)));
+    let mut v: Vec<_> = views.iter().filter(|n| pick(n)).map(|n| (*n, true)).collect();
+    v.extend(views.iter().filter(|n| pick(n)).map(|n| (*n, false)));
     v
 }
 
 pub struct Shots {
     dir: PathBuf,
+    steps: Vec<(View, bool)>,
     idx: usize,
     frames: u32,
     pending: bool,
 }
 
 impl Shots {
-    pub fn from_env() -> Option<Shots> {
+    pub fn from_env(views: Vec<View>) -> Option<Shots> {
         let dir = PathBuf::from(std::env::var_os("APP_SHOTS")?);
         std::fs::create_dir_all(&dir).ok()?;
-        Some(Shots { dir, idx: 0, frames: 0, pending: false })
+        Some(Shots { dir, steps: steps(&views), idx: 0, frames: 0, pending: false })
     }
 
     pub fn current(&self) -> Option<(View, bool)> {
-        steps().get(self.idx).copied()
+        self.steps.get(self.idx).copied()
     }
 
     pub fn tick(&mut self, ctx: &egui::Context) {

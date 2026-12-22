@@ -9,6 +9,7 @@ mod canvas;
 mod core;
 mod fmt;
 mod fwtrust;
+mod icons;
 mod kit;
 mod shots;
 mod theme;

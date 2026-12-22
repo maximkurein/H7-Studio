@@ -1,7 +1,7 @@
 //! Обмен: журнал кадров nanopb-TCP в hex, подробный пошаговый разбор прохождения
 //! команды по коду прошивки с переходом в редактор и горячей пересборкой виртуальной платы.
 
-use crate::app::{Act, Shared, View};
+use crate::app::{Act, Shared};
 use crate::core::{editor, frame, trace};
 use crate::kit::*;
 use crate::theme::mix;
@@ -42,7 +42,12 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         .and_then(|r| editor::src_mtime(r, &sh.cfg))
         .is_some_and(|m| sh.st.vboard_built_mtime > 0 && m > sh.st.vboard_built_mtime);
 
-    journal_tabs(ui, sh, 0);
+    title(
+        ui,
+        &p,
+        "Команды",
+        "Кадры nanopb-TCP студии и UGCTL ([длина LE 4][тег][protobuf]). Щелчок по строке — байты и разбор по шагам прошивки.",
+    );
     egui::CollapsingHeader::new(RichText::new("Отправить свой кадр").color(p.fg2)).id_salt("rawframe").show(ui, |ui| {
         card(ui, &p, "", |ui| {
             ui.horizontal(|ui| {
@@ -57,9 +62,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             });
             ui.horizontal(|ui| {
                 ui.label("protobuf, hex:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut st.pb).desired_width(420.0).hint_text("08 02 — block_type = BU"),
-                );
+                ui.add(line_edit(&mut st.pb).desired_width(420.0).hint_text("08 02 — block_type = BU"));
                 let pb = frame::parse_hex(&st.pb);
                 if ui.add_enabled(pb.is_ok() && sh.connected(), egui::Button::new("Отправить")).clicked() {
                     sh.job(Job::Raw { tag: st.tag, pb: pb.unwrap_or_default() });
@@ -68,7 +71,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                     ui.label(
                         RichText::new(format!("кадр: {}", frame::hex(&frame::build(st.tag, &b))))
                             .monospace()
-                            .small()
+                            .size(11.5)
                             .color(p.muted),
                     );
                 }
@@ -107,20 +110,16 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             };
             sh.act(Act::OpenProto(msg));
         }
-        ui.label(RichText::new(format!("{} обменов", sh.st.txns.len())).color(p.muted));
+        ui.add(egui::Label::new(RichText::new(format!("{} обменов", sh.st.txns.len())).color(p.muted)).extend());
 
         if let Some(root) = &fw_dir {
             if sh.st.vboard.is_some() {
                 ui.separator();
-                let lbl = if dirty {
-                    "⟳ Пересобрать виртуальную плату (код изменён!)"
-                } else {
-                    "⟳ Пересобрать виртуальную плату"
-                };
                 let btn = if dirty {
-                    egui::Button::new(RichText::new(lbl).strong().color(p.accent_fg)).fill(p.warn)
+                    egui::Button::new(RichText::new("Код изменён — пересобрать плату").strong().color(p.accent_fg))
+                        .fill(p.warn)
                 } else {
-                    egui::Button::new(RichText::new(lbl).color(p.accent_fg)).fill(p.accent)
+                    egui::Button::new("Пересобрать виртуальную плату")
                 };
                 if ui
                     .add_enabled(sh.st.busy.is_none(), btn)
@@ -142,67 +141,71 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     if let Some(err) = &sh.st.vboard_build_err {
         ui.add_space(4.0);
         card(ui, &p, "Ошибка пересборки виртуальной платы", |ui| {
-            ui.add(egui::Label::new(RichText::new(err).monospace().small().color(p.err)).wrap());
+            ui.add(egui::Label::new(RichText::new(err).monospace().size(11.5).color(p.err)).wrap());
         });
     }
 
     ui.add_space(4.0);
     card(ui, &p, "Журнал обменов (нажмите на строку для разбора)", |ui| {
-        egui::Grid::new("tx").striped(true).num_columns(5).spacing([14.0, 4.0]).show(ui, |ui| {
-            for h in ["время", "запрос", "мс", "итог", ""] {
-                ui.label(RichText::new(h).strong().color(p.fg2));
-            }
-            ui.end_row();
-            for (i, t) in sh.st.txns.iter().enumerate().rev().take(200) {
-                let ugctl = t.external && t.what.starts_with("UGCTL");
-                if (st.who == 3 && t.ok && t.diff.is_none())
-                    || (st.who == 1 && !ugctl)
-                    || (st.who == 2 && t.external)
-                    || (st.hide_status && t.tag == frame::TAG_GET_BLOCK_STATUS)
-                {
-                    continue;
-                }
-                let is_sel = st.sel == Some(i);
-                ui.label(RichText::new(crate::fmt::clock(t.t)).monospace().small());
-                ui.horizontal(|ui| {
-                    if t.external {
-                        if t.what.starts_with("UGCTL") {
-                            badge(ui, &p, "UGCTL", p.accent);
-                        } else {
-                            badge(ui, &p, "EXT", p.clk);
-                        }
-                    }
-                    if let Some(d) = &t.diff {
-                        ui.label(RichText::new("≠ вирт.").small().color(p.err)).on_hover_text(d);
-                    }
-                    let req_txt = RichText::new(format!("0x{:02x} {}", t.tag, t.what)).monospace().color(if is_sel {
-                        p.accent
-                    } else {
-                        p.fg
-                    });
-                    if ui.selectable_label(is_sel, req_txt).clicked() {
-                        st.sel = if is_sel { None } else { Some(i) };
-                    }
-                });
-                ui.label(format!("{:.1}", t.ms));
-                let res_txt = RichText::new(&t.result).color(if t.ok { p.fg2 } else { p.err });
-                if ui.selectable_label(is_sel, res_txt).clicked() {
-                    st.sel = if is_sel { None } else { Some(i) };
-                }
-                let btn_lbl = if st.detailed_trace { "разбор" } else { "байты" };
-                if ui.small_button(btn_lbl).clicked() {
-                    st.sel = if is_sel { None } else { Some(i) };
+        egui::ScrollArea::horizontal().id_salt("tx_scroll").show(ui, |ui| {
+            egui::Grid::new("tx").striped(true).num_columns(5).spacing([14.0, 4.0]).show(ui, |ui| {
+                for h in ["время", "запрос", "мс", "итог", ""] {
+                    ui.label(RichText::new(h).strong().color(p.fg2));
                 }
                 ui.end_row();
-                if is_sel && !st.detailed_trace {
-                    ui.label("");
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(format!("→ {}", frame::hex(&t.tx))).monospace().small().color(p.clk));
-                        ui.label(RichText::new(format!("← {}", frame::hex(&t.rx))).monospace().small().color(p.dig));
+                for (i, t) in sh.st.txns.iter().enumerate().rev().take(200) {
+                    let ugctl = t.external && t.what.starts_with("UGCTL");
+                    if (st.who == 3 && t.ok && t.diff.is_none())
+                        || (st.who == 1 && !ugctl)
+                        || (st.who == 2 && t.external)
+                        || (st.hide_status && t.tag == frame::TAG_GET_BLOCK_STATUS)
+                    {
+                        continue;
+                    }
+                    let is_sel = st.sel == Some(i);
+                    ui.label(RichText::new(crate::fmt::clock(t.t)).monospace().size(11.5));
+                    ui.horizontal(|ui| {
+                        if t.external {
+                            if t.what.starts_with("UGCTL") {
+                                badge(ui, &p, "UGCTL", p.accent);
+                            } else {
+                                badge(ui, &p, "EXT", p.clk);
+                            }
+                        }
+                        if let Some(d) = &t.diff {
+                            ui.label(RichText::new("≠ вирт.").small().color(p.err)).on_hover_text(d);
+                        }
+                        let req_txt = RichText::new(format!("0x{:02x} {}", t.tag, t.what))
+                            .monospace()
+                            .color(if is_sel { p.accent } else { p.fg });
+                        if ui.selectable_label(is_sel, req_txt).clicked() {
+                            st.sel = if is_sel { None } else { Some(i) };
+                        }
                     });
+                    ui.label(format!("{:.1}", t.ms));
+                    let res_txt = RichText::new(&t.result).color(if t.ok { p.fg2 } else { p.err });
+                    if ui.selectable_label(is_sel, res_txt).clicked() {
+                        st.sel = if is_sel { None } else { Some(i) };
+                    }
+                    let btn_lbl = if st.detailed_trace { "разбор" } else { "байты" };
+                    if ui.small_button(btn_lbl).clicked() {
+                        st.sel = if is_sel { None } else { Some(i) };
+                    }
                     ui.end_row();
+                    if is_sel && !st.detailed_trace {
+                        ui.label("");
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(format!("→ {}", frame::hex(&t.tx))).monospace().size(11.5).color(p.clk),
+                            );
+                            ui.label(
+                                RichText::new(format!("← {}", frame::hex(&t.rx))).monospace().size(11.5).color(p.dig),
+                            );
+                        });
+                        ui.end_row();
+                    }
                 }
-            }
+            });
         });
     });
 
@@ -290,7 +293,7 @@ fn show_trace_panel(ui: &mut egui::Ui, sh: &Shared, t: &crate::worker::Txn, fw_d
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
                                             ui.label(RichText::new(&r.label).small().strong().color(p.fg));
-                                            ui.label(RichText::new(&loc).monospace().small().color(p.muted));
+                                            ui.label(RichText::new(&loc).monospace().size(11.5).color(p.muted));
                                             if ui
                                                 .small_button("Код")
                                                 .on_hover_text("Показать внутри H7 Studio")
@@ -316,28 +319,10 @@ fn show_trace_panel(ui: &mut egui::Ui, sh: &Shared, t: &crate::worker::Txn, fw_d
 
         if fw_dir.is_some() && sh.st.vboard.is_some() {
             hint(
-                    ui,
-                    &p,
-                    "Цикл отладки: нажмите «Редактор» на нужном шаге → поправьте C-код и сохраните (Ctrl+S) → нажмите «⟳ Пересобрать виртуальную плату» выше → повторите запрос в UGCTL.",
-                );
+                ui,
+                &p,
+                "Цикл отладки: нажмите «Редактор» на нужном шаге → поправьте C-код и сохраните (Ctrl+S) → нажмите «Пересобрать» выше → повторите запрос в UGCTL.",
+            );
         }
     });
-}
-
-/// Шапка «Журнала»: команды (обмен) и лог платы — два вида одного журнала.
-pub fn journal_tabs(ui: &mut egui::Ui, sh: &Shared, sel: usize) {
-    let p = sh.pal;
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Журнал").size(22.0).strong().color(p.fg));
-        info(
-            ui,
-            &p,
-            "Команды — кадры nanopb-TCP студии и UGCTL ([длина LE 4][тег][protobuf]); щелчок по строке — байты и разбор по шагам прошивки. Лог платы — строки USART3 (ugctl_log).",
-        );
-        ui.add_space(12.0);
-        if let Some(i) = segments(ui, &p, &["Команды", "Лог платы"], sel) {
-            sh.act(Act::Go(if i == 0 { View::Exchange } else { View::Log }));
-        }
-    });
-    ui.add_space(6.0);
 }

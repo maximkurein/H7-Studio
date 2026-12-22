@@ -74,14 +74,14 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     }
     egui::ScrollArea::vertical().show(ui, |ui| {
         if pr.project {
-            h1(
+            crate::kit::title(
                 ui,
                 &p,
                 &format!("Плата {} · {}", pr.board, pr.chip),
                 "Основная плата: отладка и контроллер БУ/БЗ (Э3). Нажмите на узел на плате или строку в таблице — подробности и переход в board_pins.h в редакторе.",
             );
         } else {
-            h1(
+            crate::kit::title(
                 ui,
                 &p,
                 &format!("Плата {} · {}", pr.board, pr.chip),
@@ -148,7 +148,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                     }
                     ui.add_space(6.0);
                     if pr.project { ui.horizontal(|ui| {
-                        if ui.button("Показать в «Код»").clicked() {
+                        if ui.button("Показать в «Правке кода»").clicked() {
                             sh.act(Act::OpenCode("app/board/board_pins.h".into(), Some(idx.pin.split(' ').next().unwrap_or("PG14").into())));
                         }
                         if ui.button("Открыть в редакторе").clicked() {
@@ -174,7 +174,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             });
             let title = if pr.project { "Цепи платы контроллера БУ / БЗ (Э3)" } else { "Выводы на плате" };
             card(&mut cols[1], &p, title, |ui| {
-                egui::ScrollArea::vertical().id_salt(("board_wiring", pr.id)).max_height(260.0).show(ui, |ui| {
+                egui::ScrollArea::both().id_salt(("board_wiring", pr.id)).auto_shrink([false, true]).max_height(300.0).show(ui, |ui| {
                     egui::Grid::new("board_wiring").num_columns(3).spacing([10.0, 4.0]).striped(true).show(ui, |ui| {
                         for h in ["Вывод", "Сигнал", "Назначение"] {
                             ui.label(RichText::new(h).strong().color(p.fg2));
@@ -189,7 +189,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                                 st.selected = Some(i);
                             }
                             ui.label(RichText::new(pin.signal).color(p.fg));
-                            ui.label(RichText::new(pin.note).small().color(p.fg2));
+                            ui.add(egui::Label::new(RichText::new(pin.note).small().color(p.fg2)).wrap());
                             ui.end_row();
                         }
                     });
@@ -237,12 +237,17 @@ fn draw_nucleo(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     cv.text(135.0, 267.0, Align2::CENTER_TOP, "B2 RESET (NRST)", 9.5, silk);
     if cv
         .hit(ui, "b2_rst", 115.0, 225.0, 40.0, 45.0)
-        .on_hover_text(if pr.project { "Аппаратный сброс — повторно читает перемычку PG14" } else { "Аппаратный сброс NRST" })
+        .on_hover_text(if pr.project {
+            "Аппаратный сброс — повторно читает перемычку PG14"
+        } else {
+            "Аппаратный сброс NRST"
+        })
         .clicked()
     {
         st.selected = find(&|x| x.signal.contains("B2 RESET") || x.signal.contains("B1 USER"));
     }
-    if cv.hit(ui, "b1_user", 115.0, 120.0, 40.0, 45.0).on_hover_text("Кнопка пользователя B1 — PC13").clicked() {
+    if cv.hit(ui, "b1_user", 115.0, 120.0, 40.0, 45.0).on_hover_text("Кнопка пользователя B1 — PC13").clicked()
+    {
         st.selected = find(&|x| x.signal.contains("B1 USER"));
     }
 
@@ -271,7 +276,8 @@ fn draw_nucleo(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     cv.text(548.0, 188.0, Align2::CENTER_CENTER, format!("Cortex-M7 · {} МГц", pr.core_mhz), 10.5, p.clk);
     let ram = if pr.project { "LQFP144 · 2МБ / 1МБ" } else { "LQFP144 · 2МБ / 512КБ" };
     cv.text(548.0, 208.0, Align2::CENTER_CENTER, ram, 10.0, Color32::from_rgb(0xb8, 0xc2, 0xd4));
-    let role = if pr.project { ("БУ/БЗ контроллер", p.ok) } else { ("учебная плата", p.warn) };
+    let role =
+        if pr.project { ("БУ/БЗ контроллер", p.ok) } else { ("учебная плата", p.warn) };
     cv.text(548.0, 232.0, Align2::CENTER_CENTER, role.0, 10.0, role.1);
 
     // Ethernet RJ45 CN14 + PHY LAN8742A справа
@@ -284,7 +290,11 @@ fn draw_nucleo(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     }
     if cv
         .hit(ui, "eth_rj45", 865.0, 108.0, 110.0, 116.0)
-        .on_hover_text(if pr.project { "Ethernet 100 Мбит (RMII): nanopb-TCP сервер платы" } else { "Ethernet 100 Мбит (RMII), PHY LAN8742A" })
+        .on_hover_text(if pr.project {
+            "Ethernet 100 Мбит (RMII): nanopb-TCP сервер платы"
+        } else {
+            "Ethernet 100 Мбит (RMII), PHY LAN8742A"
+        })
         .clicked()
     {
         st.selected = find(&|x| x.group == "eth");
@@ -304,7 +314,7 @@ fn draw_nucleo(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         (
             &[
                 ("CN11: 1-Wire", "PC10 / PC11", "ow", 240.0, 84.0, 5),
-                ("CN7/12: SPI1 АЦП", "PB3/4/5 + PC0/2/8/12", "spi", 365.0, 84.0, 7),
+                ("CN7/12: SPI1 АЦП", "PB3/4/5 + PC0/2/8/12", "spi", 410.0, 84.0, 7),
                 ("CN11: UART_B", "PD5/6 + PG10 DE", "uart", 655.0, 84.0, 17),
             ],
             &[

@@ -19,10 +19,9 @@ impl Default for St {
 
 pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     let p = sh.pal;
-    crate::views::exchange::journal_tabs(ui, sh, 1);
+    crate::kit::title(ui, &p, "Лог платы", "Строки USART3 (ugctl_log) с ST-Link VCP или виртуальной платы.");
     ui.horizontal(|ui| {
-        ui.label("Фильтр:");
-        ui.text_edit_singleline(&mut st.filter);
+        ui.add(line_edit(&mut st.filter).hint_text("фильтр"));
         ui.checkbox(&mut st.follow, "следить");
         ui.checkbox(&mut st.hide_status, "скрыть GetBlockStatus");
         if ui.button("Очистить").clicked() {
@@ -69,7 +68,8 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                 cmds.push(("d", "снимок g_h7_diag"));
             }
             for (c, what) in cmds {
-                if ui.add_enabled(can_send, egui::Button::new(RichText::new(c).monospace()))
+                if ui
+                    .add_enabled(can_send, egui::Button::new(RichText::new(c).monospace()))
                     .on_hover_text(what)
                     .on_disabled_hover_text("Откройте порт лога USART3 или запустите виртуальную плату")
                     .clicked()
@@ -87,6 +87,8 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             .stick_to_bottom(st.follow)
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                ui.spacing_mut().interact_size.y = 0.0;
+                ui.spacing_mut().item_spacing.y = 4.0;
                 for l in sh.st.log.iter().filter(|l| {
                     (!st.hide_status || !l.text.contains("GetBlockStatus"))
                         && (st.filter.is_empty() || l.text.contains(&st.filter))
@@ -121,7 +123,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                         LogSrc::External => ("EXT", p.clk),
                     };
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(crate::fmt::clock(l.t)).monospace().small().color(p.muted));
+                        ui.label(RichText::new(crate::fmt::clock(l.t)).monospace().size(11.5).color(p.muted));
                         ui.label(RichText::new(src_tag).small().color(src_col));
                         ui.label(RichText::new(&l.text).monospace().color(c));
                     });

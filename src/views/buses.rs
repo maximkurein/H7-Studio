@@ -10,7 +10,7 @@ use eframe::egui::{self, RichText};
 
 pub fn show(ui: &mut egui::Ui, sh: &Shared) {
     let p = sh.pal;
-    h1(
+    crate::kit::title(
         ui,
         &p,
         "Шины и выводы",
@@ -45,7 +45,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared) {
                                 .color(if v != 0 { p.accent } else { p.fg2 }),
                         );
                         ui.label(s.strobes[*pin as usize].to_string());
-                        ui.label(RichText::new(*what).small().color(p.muted));
+                        ui.add(egui::Label::new(RichText::new(*what).small().color(p.muted)).wrap());
                         ui.end_row();
                     }
                 });
@@ -108,7 +108,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared) {
                     continue;
                 }
                 ui.label(RichText::new(name).color(p.fg2));
-                ui.label(RichText::new(format!("0x{addr:08x}")).monospace().small().color(p.muted));
+                ui.label(RichText::new(format!("0x{addr:08x}")).monospace().size(11.5).color(p.muted));
                 ui.label(
                     RichText::new(
                         val.map(|v| format!("0x{:04x}  {}", v & 0xFFFF, bin_groups(v & 0xFFFF, 16)))

@@ -125,9 +125,9 @@ impl St {
     /// Начать правку выбранного файла в студии, курсор — на строке `line`.
     fn start_edit(&mut self, root: &Path, line: usize) {
         let Some(rel) = self.selected.clone() else { return };
-        let read = std::fs::read(root.join(&rel)).map_err(|e| e.to_string()).and_then(|b| {
-            String::from_utf8(b).map_err(|_| "файл не в UTF-8 — править его здесь нельзя".to_string())
-        });
+        let read = std::fs::read(root.join(&rel))
+            .map_err(|e| e.to_string())
+            .and_then(|b| String::from_utf8(b).map_err(|_| "файл не в UTF-8 — править его здесь нельзя".to_string()));
         match read {
             Ok(raw) => {
                 self.crlf = raw.contains("\r\n");
@@ -262,7 +262,8 @@ impl St {
         self.root = Some(root.to_path_buf());
         if self.selected.is_none() {
             let main = self.kind.main_in(root);
-            let first = self.files.iter().find(|f| f.ends_with("dispatch.c") || **f == main).or_else(|| self.files.first());
+            let first =
+                self.files.iter().find(|f| f.ends_with("dispatch.c") || **f == main).or_else(|| self.files.first());
             if let Some(first) = first {
                 let f = first.clone();
                 self.selected = Some(f.clone());
@@ -300,7 +301,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     let ed_name = editor::chosen_name(&sh.cfg).unwrap_or("редакторе");
 
     let pr = sh.cfg.profile();
-    h1(
+    crate::kit::title(
         ui,
         &p,
         "Правка кода",
@@ -324,8 +325,22 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         });
         return;
     };
-    flash_card(ui, sh, st, &root);
+    let flashable = sh.cfg.kind().is_rust() || crate::core::firmware::make_target(&root).is_some();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Редактор").color(p.fg2));
+        let mut c = sh.cfg.clone();
+        if super::settings::editor_picker(ui, &p, &mut c) {
+            sh.act(Act::SetEditor(Box::new(c)));
+        }
+        if ui.button(format!("Папка в {ed_name}")).on_hover_text(root.display().to_string()).clicked() {
+            sh.act(Act::OpenDirEditor(root.clone()));
+        }
+    });
     ui.add_space(6.0);
+    if flashable {
+        flash_card(ui, sh, st, &root);
+        ui.add_space(8.0);
+    }
 
     if st.root.as_deref() != Some(root.as_path()) || st.kind != sh.cfg.kind() {
         st.kind = sh.cfg.kind();
@@ -347,72 +362,41 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     let dirty = st.disk_mtime.is_some_and(|m| sh.st.vboard_built_mtime > 0 && m > sh.st.vboard_built_mtime);
     let mut req: Option<Req> = None;
 
-    card(ui, &p, "", |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Открывать в:").color(p.fg2));
-            let mut c = sh.cfg.clone();
-            if super::settings::editor_picker(ui, &p, &mut c) {
-                sh.act(Act::SetEditor(Box::new(c)));
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(format!("Прошивка: {}", root.display())).monospace().small().color(p.fg2));
-            if ui.button(format!("Папка в {ed_name}")).clicked() {
-                sh.act(Act::OpenDirEditor(root.clone()));
-            }
-            if !sh.cfg.profile().project {
-                return;
-            }
-            ui.separator();
-            let rebuild_lbl = if dirty {
-                "⟳ Пересобрать виртуальную плату (код изменён!)"
-            } else {
-                "⟳ Пересобрать виртуальную плату"
-            };
-            let btn = if dirty {
-                egui::Button::new(RichText::new(rebuild_lbl).strong().color(p.accent_fg)).fill(p.warn)
-            } else {
-                egui::Button::new(RichText::new(rebuild_lbl).color(p.accent_fg)).fill(p.accent)
-            };
-            if ui
-                .add_enabled(sh.st.busy.is_none(), btn)
-                .on_hover_text(
-                    "Собрать виртуальную плату в динамическую библиотеку (C: app/*.c через cc, Rust: rust/ugctl-core \
-                     через cargo) и горячо подменить её без перезапуска H7 Studio и без разрыва связи с UGCTL Server Node.",
-                )
-                .clicked()
-            {
-                st.pending = false;
-                sh.job(Job::VRebuild(root.clone(), sh.cfg.vboard_pg14));
-            }
-            if let Some(msg) = sh.st.vboard_last_build.as_ref().filter(|_| sh.st.vboard_build_err.is_none()) {
-                badge(ui, &p, msg, p.ok);
-            } else if sh.st.vboard.is_some() && sh.st.vboard_gen == 0 {
-                badge(ui, &p, "встроенная сборка", p.muted);
-            }
-        });
-        if !sh.cfg.profile().project {
-            hint(ui, &p, "Виртуальная плата исполняет проект БУ/БЗ и есть только у NUCLEO-H743ZI2; учебную плату собирайте и прошивайте картой выше.");
-            return;
-        }
-        ui.horizontal_wrapped(|ui| {
+    if sh.cfg.profile().project {
+        card(ui, &p, "Виртуальная плата", |ui| {
+            ui.horizontal_wrapped(|ui| {
             let connected = sh.st.virtual_connected();
-            if !connected && !sh.connected() && ui.add_enabled(sh.st.busy.is_none(), egui::Button::new("Подключить виртуальную плату")).clicked() {
+            let idle = sh.st.busy.is_none();
+            let (text, tip) = if connected {
+                ("Собрать и проверить", "Пересобрать виртуальную плату из исходников и прогнать проверки")
+            } else {
+                (
+                    "Собрать",
+                    "Собрать виртуальную плату в динамическую библиотеку (C: app/*.c через cc, Rust: rust/ugctl-core через cargo) \
+                     и подменить её без перезапуска студии и без разрыва связи с UGCTL",
+                )
+            };
+            let b = egui::Button::new(RichText::new(text).strong().color(p.accent_fg)).fill(if dirty { p.warn } else { p.accent });
+            if ui.add_enabled(idle, b).on_hover_text(tip).clicked() {
+                st.pending = false;
+                sh.job(if connected { Job::VTest(root.clone()) } else { Job::VRebuild(root.clone(), sh.cfg.vboard_pg14) });
+            }
+            if !connected && !sh.connected() && ui.add_enabled(idle, egui::Button::new("Подключить")).clicked() {
                 sh.connect_virtual();
             }
-            if ui.add_enabled(connected, egui::Checkbox::new(&mut st.auto, "Автосборка и проверка при сохранении"))
+            if ui.add_enabled(connected, egui::Checkbox::new(&mut st.auto, "при каждом сохранении"))
                 .on_hover_text("Сохранили файл прошивки (здесь или в редакторе) — студия пересоберёт виртуальную плату и прогонит проверки.")
-                .on_disabled_hover_text("Нужна активная виртуальная плата")
+                .on_disabled_hover_text("Нужна подключённая виртуальная плата")
                 .changed() {
                 st.pending = false;
                 st.disk_mtime = editor::src_mtime(&root, &sh.cfg);
             }
-            if ui.add_enabled(connected && sh.st.busy.is_none(), egui::Button::new("Собрать и проверить")).clicked() {
-                st.pending = false;
-                sh.job(Job::VTest(root.clone()));
-            }
-            if !sh.st.checks.is_empty() && ui.link("К проверкам").clicked() {
-                sh.act(Act::Go(crate::app::View::Checks));
+            if dirty {
+                badge(ui, &p, "код изменён после сборки", p.warn);
+            } else if let Some(msg) = sh.st.vboard_last_build.as_ref().filter(|_| sh.st.vboard_build_err.is_none()) {
+                badge(ui, &p, msg, p.ok);
+            } else if sh.st.vboard.is_some() && sh.st.vboard_gen == 0 {
+                badge(ui, &p, "встроенная сборка", p.muted);
             }
             if let Some(last) = sh.st.builds.front().filter(|b| b.root == root) {
                 if let Some((passed,total)) = last.checks {
@@ -420,45 +404,54 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                     ui.colored_label(if last.ok { p.ok } else { p.err }, text).on_hover_text(format!("Последняя сборка {}",last.time));
                 }
             }
+            if !sh.st.checks.is_empty() && ui.link("К проверкам").clicked() {
+                sh.act(Act::Go(crate::app::View::Checks));
+            }
         });
-        hint(ui, &p, "Порядок: 1 · поправить и сохранить (здесь или в редакторе) → 2 · собрать и проверить на виртуальной плате → 3 · закоммитить в git.");
-        if !sh.st.builds.is_empty() {
-            ui.collapsing(format!("История сборок · {}", sh.st.builds.len()), |ui| {
-                egui::ScrollArea::vertical().id_salt("builds").max_height(155.0).show(ui, |ui| {
-                    for run in &sh.st.builds {
-                        let tests =
-                            run.checks.map(|(pass, total)| format!(" · проверки {pass}/{total}")).unwrap_or_default();
-                        let status = if run.ok { "✓" } else { "✕" };
-                        ui.colored_label(
-                            if run.ok { p.ok } else { p.err },
-                            format!("{status} {} · {} · {}{tests}", run.time, run.role, run.result),
-                        )
-                        .on_hover_text(run.root.display().to_string());
-                    }
-                });
-            });
-        }
-        if let Some(err) = &sh.st.vboard_build_err {
-            ui.add_space(6.0);
-            egui::Frame::new()
-                .fill(mix(p.err, 12.0, p.panel))
-                .stroke(egui::Stroke::new(1.0, p.err))
-                .corner_radius(6)
-                .inner_margin(egui::Margin::same(8))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new("Ошибка пересборки виртуальной платы (работает предыдущая сборка):")
-                            .strong()
-                            .color(p.err),
-                    );
-                    egui::ScrollArea::vertical().max_height(110.0).show(ui, |ui| {
-                        ui.add(egui::Label::new(RichText::new(err).monospace().small().color(p.fg)).wrap());
+            if !flashable {
+                egui::CollapsingHeader::new(RichText::new("Как прошить настоящую плату").color(p.fg2))
+                    .id_salt("howflash")
+                    .show(ui, |ui| rust_kinds(ui, sh, &root));
+            }
+            if !sh.st.builds.is_empty() {
+                ui.collapsing(format!("История сборок · {}", sh.st.builds.len()), |ui| {
+                    egui::ScrollArea::vertical().id_salt("builds").max_height(155.0).show(ui, |ui| {
+                        for run in &sh.st.builds {
+                            let tests = run
+                                .checks
+                                .map(|(pass, total)| format!(" · проверки {pass}/{total}"))
+                                .unwrap_or_default();
+                            let status = if run.ok { "✓" } else { "✕" };
+                            ui.colored_label(
+                                if run.ok { p.ok } else { p.err },
+                                format!("{status} {} · {} · {}{tests}", run.time, run.role, run.result),
+                            )
+                            .on_hover_text(run.root.display().to_string());
+                        }
                     });
                 });
-        }
-    });
-
-    ui.add_space(6.0);
+            }
+            if let Some(err) = &sh.st.vboard_build_err {
+                ui.add_space(6.0);
+                egui::Frame::new()
+                    .fill(mix(p.err, 12.0, p.panel))
+                    .stroke(egui::Stroke::new(1.0, p.err))
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Ошибка пересборки виртуальной платы (работает предыдущая сборка):")
+                                .strong()
+                                .color(p.err),
+                        );
+                        egui::ScrollArea::vertical().max_height(110.0).show(ui, |ui| {
+                            ui.add(egui::Label::new(RichText::new(err).monospace().size(11.5).color(p.fg)).wrap());
+                        });
+                    });
+            }
+        });
+        ui.add_space(8.0);
+    }
 
     // Основная зона: слева список файлов, справа исходник (просмотр или правка)
     let avail_h = ui.available_height().max(320.0);
@@ -468,19 +461,19 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     ui.horizontal_top(|ui| {
         ui.vertical(|ui| {
             ui.set_width(275.0);
-            card(ui, &p, "Файлы прошивки", |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut st.filter).desired_width(245.0).hint_text("фильтр: dispatch, bu_…"),
-                );
+            card(ui, &p, "Файлы", |ui| {
+                ui.add(line_edit(&mut st.filter).desired_width(245.0).hint_text("фильтр: dispatch, bu_…"));
                 ui.add_space(4.0);
                 let q = st.filter.trim().to_ascii_lowercase();
                 egui::ScrollArea::vertical().max_height((avail_h - 90.0).max(200.0)).show(ui, |ui| {
+                    ui.spacing_mut().interact_size.y = 0.0;
+                    ui.spacing_mut().item_spacing.y = 1.0;
                     for f in &st.files {
                         if !q.is_empty() && !f.to_ascii_lowercase().contains(&q) {
                             continue;
                         }
                         let sel = st.selected.as_deref() == Some(f.as_str());
-                        let r = ui.selectable_label(sel, RichText::new(f).monospace().small());
+                        let r = ui.selectable_label(sel, RichText::new(f).monospace().size(11.5));
                         if r.clicked() {
                             req = Some(Req::Select(f.clone()));
                         }
@@ -508,35 +501,60 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                             req = Some(Req::Ext(rel.clone(), st.highlight_line, None));
                         }
                         if !editing {
-                            if ui.button("✎ Править здесь").on_hover_text("Правка прямо в студии; ⌘S / Ctrl+S — сохранить").clicked() {
+                            if ui
+                                .button("✎ Править здесь")
+                                .on_hover_text("Правка прямо в студии; ⌘S / Ctrl+S — сохранить")
+                                .clicked()
+                            {
                                 req = Some(Req::EditHere(rel.clone(), st.highlight_line.unwrap_or(1)));
                             }
                             if ui.button("Обновить").clicked() {
                                 st.load_file(&root, &rel);
                             }
                         } else {
-                            if ui.add_enabled(is_dirty, egui::Button::new("💾 Сохранить")).on_hover_text("⌘S / Ctrl+S").clicked() {
+                            if ui
+                                .add_enabled(is_dirty, egui::Button::new("💾 Сохранить"))
+                                .on_hover_text("⌘S / Ctrl+S")
+                                .clicked()
+                            {
                                 save_now = true;
                             }
                             let connected = sh.st.virtual_connected();
-                            let what = if connected { "💾 Сохранить, собрать и проверить" } else { "💾 Сохранить и пересобрать" };
-                            if sh.cfg.profile().project && ui.add_enabled(sh.st.busy.is_none(), egui::Button::new(what))
-                                .on_hover_text("Сохранить и обновить виртуальную плату (с проверками, если она подключена)")
-                                .clicked()
+                            let what = if connected {
+                                "💾 Сохранить, собрать и проверить"
+                            } else {
+                                "💾 Сохранить и пересобрать"
+                            };
+                            if sh.cfg.profile().project
+                                && ui
+                                    .add_enabled(sh.st.busy.is_none(), egui::Button::new(what))
+                                    .on_hover_text(
+                                        "Сохранить и обновить виртуальную плату (с проверками, если она подключена)",
+                                    )
+                                    .clicked()
                             {
                                 save_now = true;
                                 save_and_build = true;
                             }
                             if sh.cfg.kind().is_rust()
                                 && ui
-                                    .add_enabled(sh.st.busy.is_none(), egui::Button::new(format!("💾 Сохранить и прошить {}", sh.cfg.profile().short)))
-                                    .on_hover_text("Сохранить, собрать cargo и прошить выбранную плату по SWD со сверкой Flash")
+                                    .add_enabled(
+                                        sh.st.busy.is_none(),
+                                        egui::Button::new(format!("💾 Сохранить и прошить {}", sh.cfg.profile().short)),
+                                    )
+                                    .on_hover_text(
+                                        "Сохранить, собрать cargo и прошить выбранную плату по SWD со сверкой Flash",
+                                    )
                                     .clicked()
                             {
                                 save_now = true;
                                 save_and_flash = true;
                             }
-                            let done = if is_dirty { "Отменить правки" } else { "Закончить правку" };
+                            let done = if is_dirty {
+                                "Отменить правки"
+                            } else {
+                                "Закончить правку"
+                            };
                             if ui.button(done).clicked() {
                                 st.draft = None;
                                 st.note = None;
@@ -559,13 +577,25 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                 let height = (avail_h - 105.0).max(200.0);
                 let rel = st.selected.clone().unwrap_or_default();
                 if let Some(draft) = st.draft.as_mut() {
-                    edit_view(ui, sh, &rel, st.highlight_line, &mut st.need_scroll, &mut st.place_cursor, draft, height, &mut req);
+                    edit_view(
+                        ui,
+                        sh,
+                        &rel,
+                        st.highlight_line,
+                        &mut st.need_scroll,
+                        &mut st.place_cursor,
+                        draft,
+                        height,
+                        &mut req,
+                    );
                     return;
                 }
 
                 let target_line = st.highlight_line;
                 let scroll_now = std::mem::take(&mut st.need_scroll);
-                egui::ScrollArea::both().max_height(height).show(ui, |ui| {
+                egui::ScrollArea::both().auto_shrink([false, false]).max_height(height).show(ui, |ui| {
+                    ui.spacing_mut().interact_size.y = 0.0;
+                    ui.spacing_mut().item_spacing.y = 3.0;
                     for (idx, line) in st.lines.iter().enumerate() {
                         let ln = idx + 1;
                         let is_hl = target_line == Some(ln);
@@ -577,13 +607,13 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                                         egui::Rect::from_min_size(r.min, egui::vec2(r.width().max(600.0), 18.0));
                                     ui.painter().rect_filled(row_r, 2.0, mix(p.accent, 22.0, p.panel));
                                 }
-                                ui.label(RichText::new(format!("{ln:4}")).monospace().small().color(if is_hl {
+                                ui.label(RichText::new(format!("{ln:4}")).monospace().size(11.5).color(if is_hl {
                                     p.accent
                                 } else {
                                     p.muted
                                 }));
                                 let lresp = ui.add(
-                                    egui::Label::new(RichText::new(line).monospace().small().color(if is_hl {
+                                    egui::Label::new(RichText::new(line).monospace().size(11.5).color(if is_hl {
                                         p.fg
                                     } else {
                                         p.fg2
@@ -662,7 +692,8 @@ fn edit_view(
         let focus = line.unwrap_or(1).saturating_sub(1) as f32;
         scroll = scroll.vertical_scroll_offset((focus * row_height - height * 0.35).max(0.0));
     }
-    let start = line.map(|l| draft.split_inclusive('\n').take(l.saturating_sub(1)).map(|s| s.chars().count()).sum::<usize>());
+    let start =
+        line.map(|l| draft.split_inclusive('\n').take(l.saturating_sub(1)).map(|s| s.chars().count()).sum::<usize>());
     let fg = p.fg;
     scroll.show(ui, |ui| {
         ui.horizontal_top(|ui| {
@@ -706,6 +737,25 @@ fn flash_job(sh: &Shared, root: &Path, flash: bool) -> Job {
     Job::BuildFlash { fw_dir: root.to_path_buf(), kind, elf, ocd: sh.cfg.ocd.clone(), flash }
 }
 
+/// C `app/` H743 студия не прошивает: объяснение и выбор Rust-варианта.
+fn rust_kinds(ui: &mut egui::Ui, sh: &Shared, root: &Path) {
+    para(
+        ui,
+        &sh.pal,
+        "Полный образ C-прошивки (с HAL и startup) собирает и прошивает CubeIDE. Из студии на плату прошиваются Rust-варианты:",
+    );
+    let kinds = crate::core::firmware::Source::open(root.to_path_buf()).map(|s| s.kinds).unwrap_or_default();
+    ui.horizontal_wrapped(|ui| {
+        for k in kinds.into_iter().filter(|k| k.is_rust()) {
+            if ui.button(k.label()).clicked() {
+                let mut c = sh.cfg.clone();
+                c.fw_kind = k.id().into();
+                sh.act(Act::SaveCfg(Box::new(c)));
+            }
+        }
+    });
+}
+
 /// «Сборка и прошивка»: Rust-вариант — cargo и OpenOCD на выбранную плату, как в Pill Studio.
 fn flash_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, root: &Path) {
     let p = sh.pal;
@@ -715,25 +765,6 @@ fn flash_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, root: &Path) {
     card(ui, &p, &format!("Сборка и прошивка {}", pr.board), |ui| {
         ui.set_min_width(ui.available_width());
         let make = crate::core::firmware::make_target(root);
-        if !kind.is_rust() && make.is_none() {
-            para(
-                ui,
-                &p,
-                "Вид прошивки C (app/): в проекте нет полного образа с HAL и startup, его собирает CubeIDE. Из студии собирается и \
-                 проверяется виртуальная плата (ниже). Для настоящей платы выберите Rust-вариант:",
-            );
-            let kinds = crate::core::firmware::Source::open(root.to_path_buf()).map(|s| s.kinds).unwrap_or_default();
-            ui.horizontal_wrapped(|ui| {
-                for k in kinds.into_iter().filter(|k| k.is_rust()) {
-                    if ui.button(k.label()).clicked() {
-                        let mut c = sh.cfg.clone();
-                        c.fw_kind = k.id().into();
-                        sh.act(Act::SaveCfg(Box::new(c)));
-                    }
-                }
-            });
-            return;
-        }
         // Автосборка и прошивка: исходники изменились и 1.5 с не менялись.
         let stamp = editor::src_mtime(root, &sh.cfg);
         if st.auto_flash {
@@ -748,7 +779,10 @@ fn flash_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, root: &Path) {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(400));
         }
         ui.horizontal_wrapped(|ui| {
-            let go = egui::Button::new(RichText::new(format!("⚡ Собрать и прошить {}", pr.short)).strong().color(p.accent_fg)).fill(p.accent);
+            let go = egui::Button::new(
+                RichText::new(format!("⚡ Собрать и прошить {}", pr.short)).strong().color(p.accent_fg),
+            )
+            .fill(p.accent);
             if ui
                 .add_enabled(idle, go)
                 .on_hover_text(match &make {
@@ -770,9 +804,9 @@ fn flash_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, root: &Path) {
             if ui.add_enabled(idle, egui::Button::new("Только собрать")).clicked() {
                 sh.job(flash_job(sh, root, false));
             }
-            let r = ui
-                .checkbox(&mut st.auto_flash, "Автосборка и прошивка при сохранении")
-                .on_hover_text("После каждого сохранения (⌘S здесь или в редакторе) студия сама соберёт и прошьёт плату.");
+            let r = ui.checkbox(&mut st.auto_flash, "Автосборка и прошивка при сохранении").on_hover_text(
+                "После каждого сохранения (⌘S здесь или в редакторе) студия сама соберёт и прошьёт плату.",
+            );
             if r.changed() && st.auto_flash {
                 // только сохранения с этого момента
                 st.flash_done = stamp;
@@ -784,10 +818,21 @@ fn flash_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, root: &Path) {
         let line = match (swd, chip) {
             (None, _) => format!("ST-Link не подключён — студия подключит его сама ({}).", pr.ocd_target),
             (Some(_), Some(c)) if c == pr.id => format!("По SWD отвечает {} — можно прошивать.", pr.chip),
-            (Some(_), Some(c)) => format!("⚠ По SWD отвечает {}, а выбрана {}: прошивка будет отменена.", c.profile().board, pr.board),
+            (Some(_), Some(c)) => {
+                format!("⚠ По SWD отвечает {}, а выбрана {}: прошивка будет отменена.", c.profile().board, pr.board)
+            }
             (Some(_), None) => "SWD подключён, чип не опознан.".to_string(),
         };
-        hint(ui, &p, &format!("{} · вариант «{}» · {}", line, kind.label(), sh.cfg.elf_for(root).map(|e| e.display().to_string()).unwrap_or_default()));
+        hint(
+            ui,
+            &p,
+            &format!(
+                "{} · вариант «{}» · {}",
+                line,
+                kind.label(),
+                sh.cfg.elf_for(root).map(|e| e.display().to_string()).unwrap_or_default()
+            ),
+        );
         if let Some(job) = sh.st.busy.as_ref() {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -807,7 +852,7 @@ fn flash_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, root: &Path) {
                 ui.collapsing(format!("Вывод сборки и OpenOCD · {} строк", out.len()), |ui| {
                     egui::ScrollArea::vertical().id_salt("flash_out").max_height(180.0).show(ui, |ui| {
                         for l in out {
-                            ui.label(RichText::new(l).monospace().small().color(p.fg2));
+                            ui.label(RichText::new(l).monospace().size(11.5).color(p.fg2));
                         }
                     });
                 });

@@ -1,23 +1,14 @@
-//! Виджеты нового интерфейса: ⓘ вместо абзацев, сегменты, лампочки, плашки.
+//! Виджеты нового интерфейса: заголовок с ⓘ, сегменты, лампочки, плашки.
 //! (`widgets.rs` общий с Pill Studio и защищён от записи — новое живёт здесь.)
 
 use crate::theme::{mix, Pal};
+use crate::widgets::info;
 use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, Stroke, Ui};
-
-/// Значок ⓘ: пояснение только по наведению, чтобы не загромождать экран текстом.
-pub fn info(ui: &mut Ui, p: &Pal, text: &str) -> egui::Response {
-    let (rect, r) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::hover());
-    let c = if r.hovered() { p.accent } else { p.muted };
-    let painter = ui.painter();
-    painter.circle_stroke(rect.center(), 6.5, Stroke::new(1.2_f32, c));
-    painter.text(rect.center(), egui::Align2::CENTER_CENTER, "i", egui::FontId::proportional(10.5), c);
-    r.on_hover_text(text)
-}
 
 /// Заголовок экрана без абзаца пояснений: пояснение — в ⓘ.
 pub fn title(ui: &mut Ui, p: &Pal, text: &str, about: &str) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(text).size(22.0).strong().color(p.fg));
+        ui.label(RichText::new(text).size(23.0).strong().color(p.fg));
         if !about.is_empty() {
             info(ui, p, about);
         }
@@ -65,6 +56,7 @@ pub fn alert(ui: &mut Ui, p: &Pal, c: Color32, text: &str) {
 /// Лампочка: цветной кружок с подписью, пояснение по наведению.
 pub fn lamp(ui: &mut Ui, p: &Pal, on: bool, c: Color32, text: &str, tip: &str) {
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
         let (rect, r) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::hover());
         let painter = ui.painter();
         if on {

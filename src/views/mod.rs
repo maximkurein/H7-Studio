@@ -5,6 +5,7 @@ pub mod checks;
 pub mod code;
 pub mod devices;
 pub mod exchange;
+pub mod image;
 pub mod log;
 pub mod mcu;
 pub mod memory;
@@ -15,10 +16,8 @@ pub mod rtos;
 pub mod settings;
 pub mod state;
 pub mod swd;
-pub mod tune;
-pub mod image;
-pub mod scope;
 pub mod trust;
+pub mod tune;
 
 /// Плашка «обмена нет» для Rust-прошивки на экранах обмена, устройств, регулировки и проверок.
 /// Возвращает `true`, если показана (обмен недоступен).

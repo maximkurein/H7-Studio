@@ -30,9 +30,7 @@ pub fn bar(ui: &mut egui::Ui, sh: &Shared) {
     let real = sh.st.swd.as_ref().is_some_and(|s| !s.sim);
     ui.horizontal_wrapped(|ui| {
         ui.label("ELF");
-        ui.add(
-            egui::TextEdit::singleline(&mut path).desired_width(325.).hint_text("Перетащите .elf или вставьте путь"),
-        );
+        ui.add(crate::widgets::line_edit(&mut path).desired_width(325.).hint_text("Перетащите .elf или вставьте путь"));
         if ui.add_enabled(idle && !path.trim().is_empty(), egui::Button::new("Загрузить")).clicked() {
             let root = editor::resolve_fw_dir(&sh.cfg).unwrap_or_default();
             let file = PathBuf::from(path.trim().trim_matches('"'));
@@ -48,14 +46,20 @@ pub fn bar(ui: &mut egui::Ui, sh: &Shared) {
                 sh.job(Job::Verify)
             }
             match sh.st.swd.as_ref().and_then(|s| s.verified.as_ref()) {
-                Some(Ok(n)) => ui.colored_label(sh.pal.ok, format!("Flash = локальный ELF · {n} Б")).on_hover_text("Сборка разработчика: подпись не проверялась. Подлинность — экран «Подлинность ПО»."),
+                Some(Ok(n)) => ui.colored_label(sh.pal.ok, format!("Flash = локальный ELF · {n} Б")).on_hover_text(
+                    "Сборка разработчика: подпись не проверялась. Подлинность — экран «Подлинность ПО».",
+                ),
                 Some(Err(e)) => ui.colored_label(sh.pal.err, e),
                 None => ui.colored_label(sh.pal.muted, "Flash не сверена"),
             };
             if sh.st.stale {
                 ui.colored_label(
                     sh.pal.warn,
-                    if img.kind.is_rust() { "исходники rust/ новее ELF — cargo build --release" } else { "app/ новее ELF" },
+                    if img.kind.is_rust() {
+                        "исходники rust/ новее ELF — cargo build --release"
+                    } else {
+                        "app/ новее ELF"
+                    },
                 );
             }
             if img.kind.is_rust() {
@@ -75,7 +79,8 @@ pub fn bar(ui: &mut egui::Ui, sh: &Shared) {
 fn address(ui: &mut egui::Ui, sh: &Shared, img: &Image, addr: u32) {
     let text = format!("0x{addr:08X}");
     if let Some((file, n)) = img.location(addr) {
-        let ext = if crate::core::elf::is_external(file) { " · внешний код (крейт или core)" } else { "" };
+        let ext =
+            if crate::core::elf::is_external(file) { " · внешний код (крейт или core)" } else { "" };
         if ui.link(text).on_hover_text(format!("{file}:{n}{ext}")).clicked() {
             sh.act(Act::OpenCode(file.clone(), Some(n.to_string())))
         }
@@ -115,7 +120,7 @@ pub fn map(ui: &mut egui::Ui, sh: &Shared, img: &Image, filter: &mut String) {
     });
     ui.horizontal(|ui| {
         ui.label(format!("Символы · {}", img.symbols.len()));
-        ui.add(egui::TextEdit::singleline(filter).hint_text("функция, переменная, ETH…"));
+        ui.add(crate::widgets::line_edit(filter).hint_text("функция, переменная, ETH…"));
     });
     let q = filter.to_lowercase();
     let hits: Vec<_> = img.symbols.iter().filter(|s| q.is_empty() || s.name.to_lowercase().contains(&q)).collect();
@@ -186,7 +191,15 @@ pub fn boot(ui: &mut egui::Ui, sh: &Shared, img: &Image) {
             });
         }
     }
-    for name in ["SystemInit", "__libc_init_array", "main", "app_init_before_kernel", "app_main", "ugctl_rtos_start", "vTaskStartScheduler"] {
+    for name in [
+        "SystemInit",
+        "__libc_init_array",
+        "main",
+        "app_init_before_kernel",
+        "app_main",
+        "ugctl_rtos_start",
+        "vTaskStartScheduler",
+    ] {
         if let Some(a) = img.function(name) {
             ui.horizontal(|ui| {
                 ui.label("↓");

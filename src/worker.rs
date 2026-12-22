@@ -7,7 +7,6 @@ use crate::core::client::{self, Client, Exchange};
 use crate::core::frame::{self, ReadData};
 use crate::core::openocd::{OcdConfig, OpenOcd};
 use crate::core::pb::{self, DeviceNode, GetBlockStatusResponse};
-use crate::core::scope::Point;
 use crate::core::serial::LogPort;
 use crate::core::session::Session;
 use crate::core::vboard::{self, Pg14, Snapshot, VBoard, VEvent};
@@ -208,7 +207,6 @@ pub struct Trial {
 #[derive(Clone, Debug, Default)]
 pub struct State {
     pub trial: Option<Result<Trial, String>>,
-    pub points: VecDeque<Arc<Point>>,
     pub image: Option<Arc<elf::Image>>,
     pub image_error: Option<String>,
     pub stale: bool,
@@ -677,15 +675,11 @@ impl Io {
                     ses.log("V", l);
                 }
             }
-            let mut captured = vec![];
             self.edit(|st| {
                 st.vsnap = Some(snap);
                 push_log(st, t, LogSrc::Virtual, lines);
-                push_vboard_events(st, t, events, &mut captured);
+                push_vboard_events(st, t, events);
             });
-            for point in captured {
-                self.sample(point);
-            }
         }
         let lines: Vec<String> = std::mem::take(&mut *self.log_sink.lock().unwrap_or_else(|e| e.into_inner()));
         if !lines.is_empty() {
@@ -974,7 +968,7 @@ impl Io {
                     // Rust-плата работает (роль, шаг 10 мс, лог, команды), но TCP-обмена нет.
                     self.toast(
                         Tone::Info,
-                        format!("Виртуальная плата {} запущена: лог и команды VCP на экране «Лог», обмена nanopb-TCP нет", self.fw_kind.label()),
+                        format!("Виртуальная плата {} запущена: лог и команды VCP в «Журнал» → «Лог платы», обмена nanopb-TCP нет", self.fw_kind.label()),
                     );
                     return;
                 }
@@ -2126,20 +2120,14 @@ impl Io {
         client::decode_command(&ex).map(|r| (r, ex.ms))
     }
 
-    fn sample(&mut self, p: Point) {
-        if let Some(session) = &mut self.session {
-            if let Err(e) = session.point(&p) {
-                self.session = None;
-                self.edit(|s| s.session_dir = None);
-                self.toast(Tone::Err, format!("Запись остановлена: {e}"));
-            }
+    /// Замер датчика из наблюдения — в файл сеанса.
+    fn sample(&mut self, id: &str, text: &str, valid: bool) {
+        let Some(session) = &mut self.session else { return };
+        if let Err(e) = session.watch(id, text, valid) {
+            self.session = None;
+            self.edit(|s| s.session_dir = None);
+            self.toast(Tone::Err, format!("Запись остановлена: {e}"));
         }
-        self.edit(|s| {
-            s.points.push_back(Arc::new(p));
-            while s.points.len() > 4096 {
-                s.points.pop_front();
-            }
-        });
     }
 
     fn watch_poll(&mut self) {
@@ -2149,22 +2137,15 @@ impl Io {
             }
             let res = self.read_quiet(&id);
             let t = self.now();
-            let mut point = None;
+            let mut row = None;
             self.edit(|st| {
                 let Some(w) = st.watch.iter_mut().find(|w| w.id == id) else { return };
                 w.t = t;
                 apply_read(w, &res);
-                let valid = w.ok && w.crc_ok;
-                point = Some(Point {
-                    t,
-                    id: id.clone(),
-                    value: w.value.filter(|v| valid && v.is_finite()),
-                    event: if valid { String::new() } else { w.text.clone() },
-                    error: !valid,
-                });
+                row = Some((w.text.clone(), w.ok && w.crc_ok));
             });
-            if let Some(p) = point {
-                self.sample(p);
+            if let Some((text, valid)) = row {
+                self.sample(&id, &text, valid);
             }
         }
     }
@@ -2259,14 +2240,6 @@ impl Io {
         }
         let link_ok = ex.err.is_none() || self.expect_close;
         let diff = if tag == frame::TAG_SEND_COMMAND && ex.err.is_none() { self.shadow_diff(&ex) } else { None };
-        let event = if external {
-            format!("UGCTL · {what}")
-        } else if !ok || tag == frame::TAG_SEND_COMMAND {
-            what.to_string()
-        } else {
-            String::new()
-        };
-        self.sample(Point::rtt(t, ex.ms, event, !ok || diff.is_some()));
         let txn = Txn {
             t,
             tag,
@@ -2792,7 +2765,7 @@ fn describe_request(tag: u8, tx: &[u8]) -> String {
     }
 }
 
-fn push_vboard_events(st: &mut State, t: f64, events: Vec<VEvent>, captured: &mut Vec<Point>) {
+fn push_vboard_events(st: &mut State, t: f64, events: Vec<VEvent>) {
     for ev in events {
         match ev {
             VEvent::Connected(peer) => {
@@ -2811,7 +2784,6 @@ fn push_vboard_events(st: &mut State, t: f64, events: Vec<VEvent>, captured: &mu
                     err: (rx.len() < frame::HEADER).then(|| "соединение закрыто (ошибка кадра)".into()),
                 };
                 let (result, ok) = summarize(&ex);
-                captured.push(Point::rtt(t, ms, format!("Внешний · {what}"), !ok));
                 let line = format!("RPC [{peer}] {what} → {result} ({ms:.1} мс)");
                 push_log(st, t, LogSrc::External, vec![line]);
                 st.txns.push_back(Txn {
@@ -3059,17 +3031,19 @@ mod tests {
             w.send(Job::VTemp(temp));
             w.send(Job::Record(true));
             let started = wait(&w, 5., "начало записи", |s| s.session_dir.is_some());
-            let path = std::path::PathBuf::from(started.session_dir.unwrap());
+            let path = std::path::PathBuf::from(started.session_dir.clone().unwrap());
             w.send(Job::Status);
-            let start = started.points.back().map_or(0., |p| p.t);
-            wait(&w, 5., "датчик", |s| {
-                s.points.iter().filter(|p| p.t > start && p.id == id && p.value.is_some()).count() >= 2
-            });
+            let from = |s: &State| s.watch.iter().find(|x| x.id == id).map_or(0., |x| x.t);
+            let start = from(&started);
+            wait(&w, 5., "датчик", |s| from(s) > start + 0.25);
             w.send(Job::Record(false));
             wait(&w, 5., "конец записи", |s| s.session_dir.is_none());
-            let data = crate::core::scope::load(&path.join("scope.jsonl")).unwrap();
-            assert!(data.iter().any(|p| p.id == crate::core::scope::RTT));
-            values.push(data.iter().rev().find(|p| p.id == id).unwrap().value.unwrap());
+            let data = std::fs::read_to_string(path.join("watch.csv")).unwrap();
+            let last = data.lines().rfind(|l| l.contains(id)).unwrap();
+            let cells: Vec<_> = last.split(',').collect();
+            assert_eq!(cells[3], "1", "{last}");
+            values.push(cells[2].parse::<f64>().unwrap());
+            assert!(std::fs::read_to_string(path.join("exchange.csv")).unwrap().lines().count() > 1);
             std::fs::remove_dir_all(path).unwrap();
         }
         assert!(values[1] > values[0], "{values:?}");

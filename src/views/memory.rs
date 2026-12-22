@@ -26,7 +26,7 @@ pub struct St {
 pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     let p = sh.pal;
     egui::ScrollArea::vertical().show(ui, |ui| {
-        h1(
+        crate::kit::title(
             ui,
             &p,
             "Память и векторы",
@@ -149,7 +149,7 @@ fn map_tab(ui: &mut egui::Ui, sh: &Shared) {
             for (name, area, sz, what, file, anchor) in items {
                 ui.label(RichText::new(*name).monospace().color(p.fg));
                 ui.label(RichText::new(*area).small().color(p.clk));
-                ui.label(RichText::new(*sz).monospace().small());
+                ui.label(RichText::new(*sz).monospace().size(11.5));
                 ui.label(RichText::new(*what).small().color(p.fg2));
                 ui.horizontal(|ui| {
                     if ui.small_button("Код").clicked() {
@@ -173,8 +173,8 @@ fn regions(ui: &mut egui::Ui, sh: &Shared) {
     let pr = sh.cfg.profile();
     let rm = if pr.project { "RM0433" } else { "RM0410" };
     card(ui, &p, &format!("Карта адресного пространства {} ({rm})", pr.chip), |ui| {
-        egui::Grid::new("mem_regions").num_columns(5).spacing([14.0, 5.0]).striped(true).show(ui, |ui| {
-            for h in ["Область", "Начало", "Размер", "Домен", "MPU"] {
+        egui::Grid::new("mem_regions").num_columns(6).spacing([14.0, 5.0]).striped(true).show(ui, |ui| {
+            for h in ["Область", "Начало", "Размер", "Домен", "MPU", "Назначение"] {
                 ui.label(RichText::new(h).strong().color(p.fg2));
             }
             ui.end_row();
@@ -184,6 +184,7 @@ fn regions(ui: &mut egui::Ui, sh: &Shared) {
                 ui.label(RichText::new(format!("{} КБ", r.size_kb)).monospace());
                 ui.label(RichText::new(r.domain).small().color(p.fg2));
                 ui.label(RichText::new(r.mpu).small().color(p.fg2));
+                ui.add(egui::Label::new(RichText::new(r.usage).small().color(p.fg2)).wrap());
                 ui.end_row();
             }
         });
@@ -214,9 +215,9 @@ fn vectors_tab(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                     continue;
                 }
                 ui.label(RichText::new(format!("{}", v.num)).monospace().color(p.muted));
-                ui.label(RichText::new(format!("0x{:03X}", v.offset)).monospace().small());
+                ui.label(RichText::new(format!("0x{:03X}", v.offset)).monospace().size(11.5));
                 ui.label(RichText::new(v.name).monospace().color(if v.used { p.accent } else { p.fg2 }));
-                ui.label(RichText::new(v.prio).monospace().small());
+                ui.label(RichText::new(v.prio).monospace().size(11.5));
                 ui.add(egui::Label::new(RichText::new(v.note).small().color(p.fg2)).wrap());
                 if let Some(f) = v.file {
                     ui.horizontal(|ui| {

@@ -19,7 +19,7 @@ pub struct St {
 pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     let p = sh.pal;
     egui::ScrollArea::vertical().show(ui, |ui| {
-        h1(
+        crate::kit::title(
             ui,
             &p,
             "Исполнение программы",
@@ -113,8 +113,8 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                         ui.label(RichText::new(t.name).monospace().strong().color(p.accent))
                             .on_hover_text(format!("Период: {}\n{}", t.period, t.role));
                         ui.label(RichText::new(t.prio).small().color(p.fg2));
-                        ui.label(RichText::new(format!("{} Б", t.stack_bytes)).monospace().small());
-                        ui.label(RichText::new(t.wdt_bit).monospace().small().color(p.clk));
+                        ui.label(RichText::new(format!("{} Б", t.stack_bytes)).monospace().size(11.5));
+                        ui.label(RichText::new(t.wdt_bit).monospace().size(11.5).color(p.clk));
                         ui.horizontal(|ui| {
                             if ui.small_button("Код").clicked() {
                                 sh.act(Act::OpenCode(t.file.into(), Some(t.anchor.into())));
@@ -358,11 +358,9 @@ fn execution(ui: &mut egui::Ui, sh: &Shared) {
                         value(d[6]),
                         value(d[11])
                     )),
-                    Mode::RustSuperloop => ui.label(format!(
-                        "Минимум MSP {} Б · кучи нет · PVD {}",
-                        value(d[6]),
-                        value(d[11])
-                    )),
+                    Mode::RustSuperloop => {
+                        ui.label(format!("Минимум MSP {} Б · кучи нет · PVD {}", value(d[6]), value(d[11])))
+                    }
                     _ => ui.label(format!(
                         "Сеть {} мкс · минимум MSP {} Б · свободная куча {} Б · минимум {} Б · PVD {}",
                         value(d[5]),
@@ -382,8 +380,12 @@ fn execution(ui: &mut egui::Ui, sh: &Shared) {
                 if mode.has_tasks() {
                     for (name, state, cpu, stack) in report.tasks() {
                         let cpu = if cpu <= 1000 { format!("{:.1} %", cpu as f32 / 10.) } else { "—".into() };
-                        let stack = if mode == Mode::Embassy { "общий".into() } else { format!("{} Б", value(stack)) };
-                        ui.monospace(format!("{name} · {} · CPU {cpu} · минимум стека {stack}", mode.state_name(state)));
+                        let stack =
+                            if mode == Mode::Embassy { "общий".into() } else { format!("{} Б", value(stack)) };
+                        ui.monospace(format!(
+                            "{name} · {} · CPU {cpu} · минимум стека {stack}",
+                            mode.state_name(state)
+                        ));
                     }
                 }
             });
@@ -420,7 +422,8 @@ fn execution(ui: &mut egui::Ui, sh: &Shared) {
 /// Модель Embassy для `rust/async`: исполнитель, задачи, тик embassy-time, что измеряется.
 fn embassy_model(ui: &mut egui::Ui, sh: &Shared) {
     let p = sh.pal;
-    let report = sh.st.swd.as_ref().filter(|s| !s.sim).and_then(|s| s.report.as_ref()).filter(|r| r.mode() == Mode::Embassy);
+    let report =
+        sh.st.swd.as_ref().filter(|s| !s.sim).and_then(|s| s.report.as_ref()).filter(|r| r.mode() == Mode::Embassy);
     card(ui, &p, "Embassy · исполнитель rust/async", |ui| {
         para(
             ui,
@@ -435,9 +438,17 @@ fn embassy_model(ui: &mut egui::Ui, sh: &Shared) {
         );
         if let Some(r) = report {
             let late = r.0[5];
-            ui.label(RichText::new(format!("Опоздание шага (макс., SWD): {} мкс", value(late))).strong().color(if late != u32::MAX && late > 1000 { p.warn } else { p.ok }));
+            ui.label(
+                RichText::new(format!("Опоздание шага (макс., SWD): {} мкс", value(late)))
+                    .strong()
+                    .color(if late != u32::MAX && late > 1000 { p.warn } else { p.ok }),
+            );
         } else {
-            hint(ui, &p, "Измерений нет: загрузите ELF ugctl-async, сверьте Flash и включите SWD — придёт g_h7_diag с mode = 3.");
+            hint(
+                ui,
+                &p,
+                "Измерений нет: загрузите ELF ugctl-async, сверьте Flash и включите SWD — придёт g_h7_diag с mode = 3.",
+            );
         }
         let live: Vec<(String, u32, u32, u32)> = report.map(|r| r.tasks()).unwrap_or_default();
         egui::Grid::new("embassy_tasks").num_columns(5).spacing([10.0, 6.0]).striped(true).show(ui, |ui| {

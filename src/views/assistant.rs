@@ -75,9 +75,9 @@ impl Panel {
                 if ui.checkbox(&mut self.cloud,"OpenAI").changed(){self.model.clear();}
                 if self.cloud {
                     ui.colored_label(egui::Color32::ORANGE,"Весь текст выше уйдёт в OpenAI. Удалите секреты. Возможна оплата.");
-                    ui.add(egui::TextEdit::singleline(&mut self.key).password(true).hint_text("Ключ или OPENAI_API_KEY"));
+                    ui.add(crate::widgets::line_edit(&mut self.key).password(true).hint_text("Ключ или OPENAI_API_KEY"));
                 }
-                ui.add(egui::TextEdit::singleline(&mut self.model).hint_text("Имя модели").desired_width(145.0));
+                ui.add(crate::widgets::line_edit(&mut self.model).hint_text("Имя модели").desired_width(145.0));
                 if ui
                     .add_enabled(
                         self.pending.is_none() && !self.model.trim().is_empty() && !self.prompt.trim().is_empty(),
@@ -374,7 +374,7 @@ impl Panel {
                         let _ = writeln!(self.prompt, "\n{line}");
                     }
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.note)
+                        crate::widgets::line_edit(&mut self.note)
                             .hint_text("Рекомендация или изменение без секретов")
                             .char_limit(600),
                     );

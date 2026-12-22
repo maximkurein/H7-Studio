@@ -93,7 +93,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     };
     st.ensure_loaded(fw_dir.as_deref());
 
-    h1(
+    crate::kit::title(
         ui,
         &p,
         "Протокол: Nano и gRPC",
@@ -127,7 +127,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         match &doc.source {
             SourceKind::LiveDisk(path) => {
                 badge(ui, &p, "живой файл прошивки", p.ok);
-                ui.label(RichText::new(path).monospace().small().color(p.muted));
+                ui.label(RichText::new(path).monospace().size(11.5).color(p.muted));
             }
             SourceKind::Embedded => {
                 badge(ui, &p, "встроенный снимок", p.accent);
@@ -205,9 +205,7 @@ fn show_structure(ui: &mut egui::Ui, sh: &Shared, st: &mut St, doc: &ProtoDoc) {
     // Строка поиска и быстрые переходы к главным сообщениям платы STM32H743
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Поиск:").color(p.fg2));
-        ui.add(
-            egui::TextEdit::singleline(&mut st.filter).desired_width(240.0).hint_text("имя, поле, тег, комментарий…"),
-        );
+        ui.add(line_edit(&mut st.filter).desired_width(240.0).hint_text("имя, поле, тег, комментарий…"));
         if !st.filter.is_empty() && ui.small_button("×").clicked() {
             st.filter.clear();
         }
@@ -282,7 +280,8 @@ fn show_structure(ui: &mut egui::Ui, sh: &Shared, st: &mut St, doc: &ProtoDoc) {
                             } else {
                                 format!("{}  ({})", m.name, m.fields.len())
                             };
-                            let txt = RichText::new(label).monospace().small().color(if sel { p.accent } else { p.fg });
+                            let txt =
+                                RichText::new(label).monospace().size(11.5).color(if sel { p.accent } else { p.fg });
                             if ui.selectable_label(sel, txt).clicked() {
                                 st.sel = Sel::Message(m.name.clone());
                             }
@@ -302,7 +301,7 @@ fn show_structure(ui: &mut egui::Ui, sh: &Shared, st: &mut St, doc: &ProtoDoc) {
                             let sel = st.sel == Sel::Enum(e.name.clone());
                             let txt = RichText::new(format!("{}  ({})", e.name, e.values.len()))
                                 .monospace()
-                                .small()
+                                .size(11.5)
                                 .color(if sel { p.accent } else { p.fg2 });
                             if ui.selectable_label(sel, txt).clicked() {
                                 st.sel = Sel::Enum(e.name.clone());
@@ -346,7 +345,8 @@ fn show_service_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, s: &ServiceDef
             if ui.small_button("Исходник").clicked() {
                 st.jump_to_source(s.line);
             }
-            if let Some(f) = st.file(PROTO_REL).filter(|_| ui.small_button("Открыть в редакторе").clicked()) {
+            if let Some(f) = st.file(PROTO_REL).filter(|_| ui.small_button("Открыть в редакторе").clicked())
+            {
                 sh.act(Act::OpenEditor(f, Some(s.line.to_string())));
             }
         });
@@ -408,7 +408,8 @@ fn show_message_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, doc: &ProtoDoc
             if ui.small_button("Показать в исходнике").clicked() {
                 st.jump_to_source(m.line);
             }
-            if let Some(f) = st.file(PROTO_REL).filter(|_| ui.small_button("Открыть в редакторе").clicked()) {
+            if let Some(f) = st.file(PROTO_REL).filter(|_| ui.small_button("Открыть в редакторе").clicked())
+            {
                 sh.act(Act::OpenEditor(f, Some(m.line.to_string())));
             }
         });
@@ -421,74 +422,80 @@ fn show_message_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, doc: &ProtoDoc
         if m.fields.is_empty() {
             hint(ui, &p, "Пустое сообщение (без полей).");
         } else {
-            egui::Grid::new(("proto_msg_grid", &m.name)).striped(true).num_columns(6).spacing([10.0, 5.0]).show(
-                ui,
-                |ui| {
-                    for h in ["Тег", "Wire hex", "Тип", "Поле", "nanopb (.options)", "Описание"] {
-                        ui.label(RichText::new(h).strong().color(p.fg2));
-                    }
-                    ui.end_row();
-                    for f in &m.fields {
-                        let is_enum = doc.has_enum(&f.ty) || m.nested_enums.iter().any(|ne| ne.name == f.ty);
-                        let wire_hex = proto_doc::wire_tag_hex(f.tag, &f.ty, f.repeated, f.is_map, is_enum);
-                        let wire_tip = proto_doc::wire_type_label(&f.ty, f.is_map, is_enum);
-
-                        if ui
-                            .add(
-                                egui::Label::new(
-                                    RichText::new(format!("={}", f.tag)).monospace().strong().color(p.clk),
-                                )
-                                .sense(egui::Sense::click()),
-                            )
-                            .on_hover_text(format!("Перейти к строке {} в .proto", f.line))
-                            .clicked()
-                        {
-                            st.jump_to_source(f.line);
+            egui::ScrollArea::horizontal().id_salt("proto_msg").show(ui, |ui| {
+                egui::Grid::new(("proto_msg_grid", &m.name)).striped(true).num_columns(6).spacing([10.0, 5.0]).show(
+                    ui,
+                    |ui| {
+                        for h in ["Тег", "Wire hex", "Тип", "Поле", "nanopb (.options)", "Описание"] {
+                            ui.label(RichText::new(h).strong().color(p.fg2));
                         }
-                        ui.label(RichText::new(&wire_hex).monospace().small().color(p.dig))
-                            .on_hover_text(format!("Байт(ы) ключа поля в protobuf: {wire_hex} ({wire_tip})"));
+                        ui.end_row();
+                        for f in &m.fields {
+                            let is_enum = doc.has_enum(&f.ty) || m.nested_enums.iter().any(|ne| ne.name == f.ty);
+                            let wire_hex = proto_doc::wire_tag_hex(f.tag, &f.ty, f.repeated, f.is_map, is_enum);
+                            let wire_tip = proto_doc::wire_type_label(&f.ty, f.is_map, is_enum);
 
-                        // Кликабельный тип, если это message или enum из этого .proto
-                        ui.horizontal(|ui| {
-                            if f.repeated && !f.is_map {
-                                ui.label(RichText::new("repeated").monospace().small().color(p.muted));
+                            if ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(format!("={}", f.tag)).monospace().strong().color(p.clk),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                )
+                                .on_hover_text(format!("Перейти к строке {} в .proto", f.line))
+                                .clicked()
+                            {
+                                st.jump_to_source(f.line);
                             }
-                            if doc.has_message(&f.ty) {
-                                if ui.link(RichText::new(&f.ty).monospace()).clicked() {
-                                    st.sel = Sel::Message(f.ty.clone());
+                            ui.label(RichText::new(&wire_hex).monospace().size(11.5).color(p.dig))
+                                .on_hover_text(format!("Байт(ы) ключа поля в protobuf: {wire_hex} ({wire_tip})"));
+
+                            // Кликабельный тип, если это message или enum из этого .proto
+                            ui.horizontal(|ui| {
+                                if f.repeated && !f.is_map {
+                                    ui.label(RichText::new("repeated").monospace().size(11.5).color(p.muted));
                                 }
-                            } else if doc.has_enum(&f.ty) {
-                                if ui.link(RichText::new(&f.ty).monospace().color(p.clk)).clicked() {
-                                    st.sel = Sel::Enum(f.ty.clone());
-                                }
-                            } else {
-                                ui.label(RichText::new(&f.ty).monospace().color(p.fg2));
-                            }
-                        });
-
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(&f.name).monospace().strong().color(p.fg));
-                            if let Some(oo) = &f.oneof {
-                                badge(ui, &p, "oneof", p.warn);
-                                ui.label(RichText::new(oo).small().color(p.muted));
-                            }
-                        });
-
-                        if f.nanopb_limits.is_empty() {
-                            ui.label(RichText::new("—").color(p.muted));
-                        } else {
-                            ui.horizontal_wrapped(|ui| {
-                                for lim in &f.nanopb_limits {
-                                    badge(ui, &p, lim, p.warn);
+                                if doc.has_message(&f.ty) {
+                                    if ui.link(RichText::new(&f.ty).monospace()).clicked() {
+                                        st.sel = Sel::Message(f.ty.clone());
+                                    }
+                                } else if doc.has_enum(&f.ty) {
+                                    if ui.link(RichText::new(&f.ty).monospace().color(p.clk)).clicked() {
+                                        st.sel = Sel::Enum(f.ty.clone());
+                                    }
+                                } else {
+                                    ui.label(RichText::new(&f.ty).monospace().color(p.fg2));
                                 }
                             });
-                        }
 
-                        ui.add(egui::Label::new(RichText::new(&f.comment).small().color(p.fg2)).wrap());
-                        ui.end_row();
-                    }
-                },
-            );
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&f.name).monospace().strong().color(p.fg));
+                                if let Some(oo) = &f.oneof {
+                                    badge(ui, &p, "oneof", p.warn);
+                                    ui.label(RichText::new(oo).small().color(p.muted));
+                                }
+                            });
+
+                            if f.nanopb_limits.is_empty() {
+                                ui.label(RichText::new("—").color(p.muted));
+                            } else {
+                                ui.horizontal(|ui| {
+                                    for lim in &f.nanopb_limits {
+                                        badge(ui, &p, lim, p.warn);
+                                    }
+                                });
+                            }
+
+                            ui.scope(|ui| {
+                                ui.set_min_width(260.0);
+                                ui.set_max_width(420.0);
+                                ui.add(egui::Label::new(RichText::new(&f.comment).small().color(p.fg2)).wrap());
+                            });
+                            ui.end_row();
+                        }
+                    },
+                );
+            });
         }
 
         for ne in &m.nested_enums {
@@ -509,7 +516,8 @@ fn show_enum_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, e: &EnumDef) {
             if ui.small_button("Показать в исходнике").clicked() {
                 st.jump_to_source(e.line);
             }
-            if let Some(f) = st.file(PROTO_REL).filter(|_| ui.small_button("Открыть в редакторе").clicked()) {
+            if let Some(f) = st.file(PROTO_REL).filter(|_| ui.small_button("Открыть в редакторе").clicked())
+            {
                 sh.act(Act::OpenEditor(f, Some(e.line.to_string())));
             }
         });
@@ -566,7 +574,7 @@ fn show_options(ui: &mut egui::Ui, sh: &Shared, st: &mut St, doc: &ProtoDoc) {
             for o in &doc.options {
                 ui.label(RichText::new(&o.target).monospace().color(p.fg));
                 badge(ui, &p, &o.constraint, p.warn);
-                ui.label(RichText::new(format!(":{}", o.line)).monospace().small().color(p.muted));
+                ui.label(RichText::new(format!(":{}", o.line)).monospace().size(11.5).color(p.muted));
                 // Попробовать выделить имя сообщения (`devicecontrol.CommandRequest.device_id` -> `CommandRequest`)
                 let parts: Vec<&str> = o.target.split('.').collect();
                 let msg_name = if parts.len() >= 3 { Some(parts[1]) } else { None };
@@ -588,7 +596,8 @@ fn show_options(ui: &mut egui::Ui, sh: &Shared, st: &mut St, doc: &ProtoDoc) {
             if ui.small_button("Копировать").clicked() {
                 ui.ctx().copy_text(doc.raw_options.clone());
             }
-            if let Some(f) = st.file(OPTIONS_REL).filter(|_| ui.small_button("Открыть в редакторе").clicked()) {
+            if let Some(f) = st.file(OPTIONS_REL).filter(|_| ui.small_button("Открыть в редакторе").clicked())
+            {
                 sh.act(Act::OpenEditor(f, None));
             }
         });
@@ -600,7 +609,8 @@ fn show_options(ui: &mut egui::Ui, sh: &Shared, st: &mut St, doc: &ProtoDoc) {
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
                 ui.add(
-                    egui::Label::new(RichText::new(&doc.raw_options).monospace().small().color(p.fg)).selectable(true),
+                    egui::Label::new(RichText::new(&doc.raw_options).monospace().size(11.5).color(p.fg))
+                        .selectable(true),
                 );
             });
     });
@@ -612,7 +622,7 @@ fn show_source(ui: &mut egui::Ui, sh: &Shared, st: &mut St, doc: &ProtoDoc) {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Фильтр строк:").color(p.fg2));
             ui.add(
-                egui::TextEdit::singleline(&mut st.src_filter)
+                line_edit(&mut st.src_filter)
                     .desired_width(240.0)
                     .hint_text("например CommandRequest, LinkStats, 100…"),
             );
@@ -629,7 +639,8 @@ fn show_source(ui: &mut egui::Ui, sh: &Shared, st: &mut St, doc: &ProtoDoc) {
             if ui.small_button("Копировать .proto").clicked() {
                 ui.ctx().copy_text(doc.raw_proto.clone());
             }
-            if let Some(f) = st.file(PROTO_REL).filter(|_| ui.small_button("Открыть в редакторе").clicked()) {
+            if let Some(f) = st.file(PROTO_REL).filter(|_| ui.small_button("Открыть в редакторе").clicked())
+            {
                 sh.act(Act::OpenEditor(f, st.focus_line.map(|n| n.to_string())));
             }
         });
@@ -658,7 +669,7 @@ fn show_source(ui: &mut egui::Ui, sh: &Shared, st: &mut St, doc: &ProtoDoc) {
                                 ui.horizontal(|ui| {
                                     let num_txt = RichText::new(format!("{ln:>4}"))
                                         .monospace()
-                                        .small()
+                                        .size(11.5)
                                         .color(if is_focus { p.accent } else { p.muted });
                                     if ui
                                         .add(egui::Label::new(num_txt).sense(egui::Sense::click()))

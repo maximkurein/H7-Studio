@@ -1,5 +1,5 @@
 //! Экран «Контроллер» выбранной платы (STM32H743ZIT6 или STM32F767ZIT6, в стиле Pill Studio):
-//! 4 вкладки — «Структура и шины», «Карта памяти», «Тактирование», «Все выводы».
+//! 3 вкладки — «Структура и шины», «Тактирование», «Все выводы»; карта памяти — экран «Память и векторы».
 
 use crate::app::{Act, Shared};
 use crate::canvas::Canvas;
@@ -13,7 +13,6 @@ use eframe::egui::{self, Align2, RichText, Stroke};
 pub enum Tab {
     #[default]
     Blocks,
-    Memory,
     Clocks,
     Pins,
 }
@@ -29,21 +28,27 @@ pub struct St {
 
 impl Default for St {
     fn default() -> Self {
-        St { tab: Tab::Blocks, profile: &crate::core::boards::H743, block_board: None, block: "CORE", pin_filter: String::new(), baud: "115200".into() }
+        St {
+            tab: Tab::Blocks,
+            profile: &crate::core::boards::H743,
+            block_board: None,
+            block: "CORE",
+            pin_filter: String::new(),
+            baud: "115200".into(),
+        }
     }
 }
 
 pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     let p = sh.pal;
     let pr = sh.cfg.profile();
-    h1(ui, &p, &format!("Контроллер {}", pr.chip), pr.summary);
+    crate::kit::title(ui, &p, &format!("Контроллер {}", pr.chip), pr.summary);
     if st.block_board != Some(pr.id) {
         st.block_board = Some(pr.id);
         st.block = "CORE";
     }
     ui.horizontal(|ui| {
         ui.selectable_value(&mut st.tab, Tab::Blocks, "Структура и шины");
-        ui.selectable_value(&mut st.tab, Tab::Memory, "Карта памяти");
         ui.selectable_value(&mut st.tab, Tab::Clocks, "Тактирование");
         ui.selectable_value(&mut st.tab, Tab::Pins, "Все выводы");
     });
@@ -51,7 +56,6 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     st.profile = pr;
     egui::ScrollArea::vertical().show(ui, |ui| match st.tab {
         Tab::Blocks => blocks_tab(ui, sh, st),
-        Tab::Memory => memory_tab(ui, sh),
         Tab::Clocks => clocks_tab(ui, sh, st),
         Tab::Pins => pins_tab(ui, sh, st),
     });
@@ -159,7 +163,7 @@ fn blocks_tab(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new(file).monospace().color(p.fg2));
-                if ui.button("Открыть в «Код»").clicked() {
+                if ui.button("Открыть в «Правке кода»").clicked() {
                     sh.act(Act::OpenCode(file.into(), Some(b.code_anchor.into())));
                 }
                 if ui.button("Открыть в редакторе").clicked() {
@@ -170,56 +174,28 @@ fn blocks_tab(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     });
 }
 
-fn memory_tab(ui: &mut egui::Ui, sh: &Shared) {
+fn clocks_tab(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     let p = sh.pal;
     let pr = sh.cfg.profile();
-    card(ui, &p, &format!("Адресное пространство {}", pr.chip), |ui| {
-        egui::Grid::new("mcu_mem").num_columns(5).spacing([14.0, 6.0]).striped(true).show(ui, |ui| {
-            let usage = if pr.project { "Использование в прошивке БУ/БЗ" } else { "Назначение" };
-            for h in ["Регион", "Адрес", "Размер", "MPU / кэш", usage]
-            {
+    card(ui, &p, pr.clock_title, |ui| {
+        egui::Grid::new("clk_grid").num_columns(3).spacing([16.0, 5.0]).striped(true).show(ui, |ui| {
+            for h in ["Шина / источник", "Частота", "Назначение"] {
                 ui.label(RichText::new(h).strong().color(p.fg2));
             }
             ui.end_row();
-            for r in pr.mem {
-                ui.label(RichText::new(r.name).strong().color(p.tone(r.tone)));
-                ui.label(RichText::new(format!("0x{:08X}", r.start)).monospace());
-                ui.label(RichText::new(format!("{} КБ", r.size_kb)).monospace());
-                ui.label(RichText::new(r.mpu).small().color(p.fg2));
-                ui.add(egui::Label::new(RichText::new(r.usage).small().color(p.fg2)).wrap());
+            for &(k, f, n) in pr.clocks {
+                ui.label(RichText::new(k).color(p.fg));
+                ui.label(RichText::new(f).monospace().strong().color(p.clk));
+                ui.label(RichText::new(n).color(p.fg2));
                 ui.end_row();
             }
         });
     });
-}
-
-fn clocks_tab(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
-    let p = sh.pal;
-    let pr = sh.cfg.profile();
-    card(
-        ui,
-        &p,
-        pr.clock_title,
-        |ui| {
-            egui::Grid::new("clk_grid").num_columns(3).spacing([16.0, 5.0]).striped(true).show(ui, |ui| {
-                for h in ["Шина / источник", "Частота", "Назначение"] {
-                    ui.label(RichText::new(h).strong().color(p.fg2));
-                }
-                ui.end_row();
-                for &(k, f, n) in pr.clocks {
-                    ui.label(RichText::new(k).color(p.fg));
-                    ui.label(RichText::new(f).monospace().strong().color(p.clk));
-                    ui.label(RichText::new(n).color(p.fg2));
-                    ui.end_row();
-                }
-            });
-        },
-    );
     ui.add_space(8.0);
     card(ui, &p, &format!("Калькулятор USART3 BRR (PCLK = {} МГц)", pr.usart_pclk / 1e6), |ui| {
         ui.horizontal(|ui| {
             ui.label("Скорость (бод):");
-            ui.add(egui::TextEdit::singleline(&mut st.baud).desired_width(110.0));
+            ui.add(line_edit(&mut st.baud).desired_width(110.0));
             for preset in ["9600", "38400", "115200", "921600"] {
                 if ui.small_button(preset).clicked() {
                     st.baud = preset.into();
@@ -249,9 +225,7 @@ fn pins_tab(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     let p = sh.pal;
     ui.horizontal(|ui| {
         ui.label("Фильтр:");
-        ui.add(
-            egui::TextEdit::singleline(&mut st.pin_filter).desired_width(260.0).hint_text("PG14, SPI, USART, 1-Wire…"),
-        );
+        ui.add(line_edit(&mut st.pin_filter).desired_width(260.0).hint_text("PG14, SPI, USART, 1-Wire…"));
         if ui.button("Очистить").clicked() {
             st.pin_filter.clear();
         }
@@ -277,7 +251,7 @@ fn pins_tab(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                 }
                 ui.label(RichText::new(pin.pin).monospace().strong().color(p.accent));
                 ui.label(RichText::new(pin.signal).color(p.fg));
-                ui.label(RichText::new(pin.periph).monospace().small().color(p.clk));
+                ui.label(RichText::new(pin.periph).monospace().size(11.5).color(p.clk));
                 ui.label(RichText::new(pin.board_ic).small().color(p.fg2));
                 ui.label(RichText::new(pin.note).small().color(p.fg2));
                 ui.end_row();

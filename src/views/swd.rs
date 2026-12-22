@@ -204,7 +204,10 @@ fn index_rs_functions(path: &Path, rel: &str, out: &mut Vec<FnItem>) {
         }
         let Some(pos) = t.find("fn ") else { continue };
         let head = &t[..pos];
-        if !head.split_whitespace().all(|w| matches!(w, "pub" | "pub(crate)" | "async" | "unsafe" | "const" | "extern" | "\"C\"")) {
+        if !head
+            .split_whitespace()
+            .all(|w| matches!(w, "pub" | "pub(crate)" | "async" | "unsafe" | "const" | "extern" | "\"C\""))
+        {
             continue;
         }
         let name: String = t[pos + 3..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
@@ -344,7 +347,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         }
     }
 
-    h1(
+    crate::kit::title(
         ui,
         &p,
         "SWD-отладка",
@@ -477,12 +480,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                         Some(c) => format!(" · {}, а выбрана {}", c.profile().short, pr.short),
                         None => format!(" · не {}!", pr.short),
                     };
-                    badge(
-                        ui,
-                        &p,
-                        &format!("DEV_ID 0x{dev:03x}{name}"),
-                        if ok { p.ok } else { p.err },
-                    );
+                    badge(ui, &p, &format!("DEV_ID 0x{dev:03x}{name}"), if ok { p.ok } else { p.err });
                 }
                 if ui.button("Отключить").clicked() {
                     sh.job(Job::SwdStop);
@@ -537,10 +535,13 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         ui.add_space(4.0);
         let mut zed_follow = sh.cfg.zed_follow;
         if ui
-            .checkbox(&mut zed_follow, match crate::core::editor::chosen_name(&sh.cfg) {
-                Some(name) => format!("Открывать строку в {name} при остановке"),
-                None => "Открывать строку в редакторе при остановке".to_string(),
-            })
+            .checkbox(
+                &mut zed_follow,
+                match crate::core::editor::chosen_name(&sh.cfg) {
+                    Some(name) => format!("Открывать строку в {name} при остановке"),
+                    None => "Открывать строку в редакторе при остановке".to_string(),
+                },
+            )
             .on_hover_text("При остановке ядра открывать активный файл и строку в редакторе")
             .changed()
         {
@@ -558,11 +559,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
 
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut st.bp_input)
-                    .desired_width(290.0)
-                    .hint_text("адрес, функция или пусто для строки"),
-            );
+            ui.add(line_edit(&mut st.bp_input).desired_width(290.0).hint_text("адрес, функция или пусто для строки"));
             let parsed = bp(st);
             if ui.add_enabled(swd_connected && parsed.is_some(), egui::Button::new("Точка вкл/выкл · F9")).clicked()
             {
@@ -617,7 +614,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                         ui.label(
                             RichText::new(format!("MMFAR=0x{mmfar:08x} · BFAR=0x{bfar:08x}"))
                                 .monospace()
-                                .small()
+                                .size(11.5)
                                 .color(p.fg2),
                         );
                     }
@@ -646,11 +643,11 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     ui.add_space(6.0);
     card(ui, &p, "Чтение регистра или адреса памяти", |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut st.mem_input)
-                    .desired_width(240.0)
-                    .hint_text(format!("0x{:08X} или {} / GPIOB_ODR", sh.cfg.profile().reset_reg.1, sh.cfg.profile().reset_reg.0)),
-            );
+            ui.add(line_edit(&mut st.mem_input).desired_width(240.0).hint_text(format!(
+                "0x{:08X} или {} / GPIOB_ODR",
+                sh.cfg.profile().reset_reg.1,
+                sh.cfg.profile().reset_reg.0
+            )));
             let pr = sh.cfg.profile();
             let resolved = resolve_mem_target(pr, &st.mem_input);
             if ui.add_enabled(swd_connected && resolved.is_some(), egui::Button::new("Прочитать")).clicked() {
@@ -711,44 +708,45 @@ fn sources_pane(ui: &mut egui::Ui, sh: &Shared, st: &mut St, fw_dir: Option<&Pat
                         st.rescan(root);
                     }
                 });
-                ui.add(egui::TextEdit::singleline(&mut st.query).desired_width(240.0).hint_text(
-                    if st.tree_mode == TreeMode::Files {
-                        "Имя файла или путь"
-                    } else {
-                        "Имя C-функции"
-                    },
-                ));
+                ui.add(line_edit(&mut st.query).desired_width(240.0).hint_text(if st.tree_mode == TreeMode::Files {
+                    "Имя файла или путь"
+                } else {
+                    "Имя C-функции"
+                }));
                 ui.add_space(4.0);
                 let q = st.query.trim().to_ascii_lowercase();
-                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| match st.tree_mode {
-                    TreeMode::Files => {
-                        if !q.is_empty() {
-                            for f in &st.all_files {
-                                if f.to_ascii_lowercase().contains(&q)
-                                    && ui.selectable_label(false, RichText::new(f).monospace().small()).clicked()
-                                {
-                                    open_req = Some((f.clone(), None));
+                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                    ui.spacing_mut().interact_size.y = 0.0;
+                    match st.tree_mode {
+                        TreeMode::Files => {
+                            if !q.is_empty() {
+                                for f in &st.all_files {
+                                    if f.to_ascii_lowercase().contains(&q)
+                                        && ui.selectable_label(false, RichText::new(f).monospace().size(11.5)).clicked()
+                                    {
+                                        open_req = Some((f.clone(), None));
+                                    }
                                 }
+                            } else {
+                                draw_folder(ui, &st.tree, &mut open_req, 0);
                             }
-                        } else {
-                            draw_folder(ui, &st.tree, &mut open_req, 0);
                         }
-                    }
-                    TreeMode::Functions => {
-                        for f in st.funcs.iter().take(300) {
-                            if !q.is_empty() && !f.name.to_ascii_lowercase().contains(&q) {
-                                continue;
-                            }
-                            if ui
-                                .selectable_label(
-                                    false,
-                                    RichText::new(format!("{}  ({}:{})", f.name, short_name(&f.rel), f.line))
-                                        .monospace()
-                                        .small(),
-                                )
-                                .clicked()
-                            {
-                                open_req = Some((f.rel.clone(), Some(f.line)));
+                        TreeMode::Functions => {
+                            for f in st.funcs.iter().take(300) {
+                                if !q.is_empty() && !f.name.to_ascii_lowercase().contains(&q) {
+                                    continue;
+                                }
+                                if ui
+                                    .selectable_label(
+                                        false,
+                                        RichText::new(format!("{}  ({}:{})", f.name, short_name(&f.rel), f.line))
+                                            .monospace()
+                                            .size(11.5),
+                                    )
+                                    .clicked()
+                                {
+                                    open_req = Some((f.rel.clone(), Some(f.line)));
+                                }
                             }
                         }
                     }
@@ -803,14 +801,16 @@ fn sources_pane(ui: &mut egui::Ui, sh: &Shared, st: &mut St, fw_dir: Option<&Pat
                 }
 
                 if let Some(tab) = st.active_tab.and_then(|i| st.tabs.get_mut(i)) {
-                    ui.label(RichText::new(&tab.rel).monospace().small().color(p.muted));
+                    ui.label(RichText::new(&tab.rel).monospace().size(11.5).color(p.muted));
                     ui.separator();
                     if let Some(err) = &tab.err {
                         ui.label(RichText::new(err).color(p.err));
                     } else {
                         let scroll = std::mem::take(&mut tab.scroll);
                         let rel_copy = tab.rel.clone();
-                        egui::ScrollArea::both().max_height(355.0).show(ui, |ui| {
+                        egui::ScrollArea::both().auto_shrink([false, false]).max_height(355.0).show(ui, |ui| {
+                            ui.spacing_mut().interact_size.y = 0.0;
+                            ui.spacing_mut().item_spacing.y = 3.0;
                             for (idx, line) in tab.lines.iter().enumerate() {
                                 let ln = idx + 1;
                                 let hl = tab.highlight == Some(ln);
@@ -827,13 +827,15 @@ fn sources_pane(ui: &mut egui::Ui, sh: &Shared, st: &mut St, fw_dir: Option<&Pat
                                                 mix(p.accent, 20.0, p.panel),
                                             );
                                         }
-                                        ui.label(RichText::new(format!("{ln:4}")).monospace().small().color(if hl {
-                                            p.accent
-                                        } else {
-                                            p.muted
-                                        }));
+                                        ui.label(
+                                            RichText::new(format!("{ln:4}")).monospace().size(11.5).color(if hl {
+                                                p.accent
+                                            } else {
+                                                p.muted
+                                            }),
+                                        );
                                         let lresp = ui.add(
-                                            egui::Label::new(RichText::new(line).monospace().small().color(if hl {
+                                            egui::Label::new(RichText::new(line).monospace().size(11.5).color(if hl {
                                                 p.fg
                                             } else {
                                                 p.fg2
@@ -874,7 +876,7 @@ fn draw_folder(ui: &mut egui::Ui, node: &FolderNode, open: &mut Option<(String, 
         });
     }
     for rel in &node.files {
-        if ui.selectable_label(false, RichText::new(short_name(rel)).monospace().small()).clicked() {
+        if ui.selectable_label(false, RichText::new(short_name(rel)).monospace().size(11.5)).clicked() {
             *open = Some((rel.clone(), None));
         }
     }
@@ -907,7 +909,7 @@ fn registers_pane(ui: &mut egui::Ui, sh: &Shared, st: &St) {
                         } else {
                             p.fg
                         }));
-                        ui.label(RichText::new(format!("{val}")).monospace().small().color(p.muted));
+                        ui.label(RichText::new(format!("{val}")).monospace().size(11.5).color(p.muted));
                         ui.end_row();
                     }
                 });
@@ -919,9 +921,9 @@ fn registers_pane(ui: &mut egui::Ui, sh: &Shared, st: &St) {
             egui::Grid::new("per_regs").striped(true).num_columns(3).spacing([10.0, 4.0]).show(ui, |ui| {
                 for (name, addr, val) in &s.regs {
                     ui.label(RichText::new(name).small().color(p.fg2));
-                    ui.label(RichText::new(format!("0x{addr:08x}")).monospace().small().color(p.muted));
+                    ui.label(RichText::new(format!("0x{addr:08x}")).monospace().size(11.5).color(p.muted));
                     ui.label(
-                        RichText::new(val.map(|v| format!("0x{v:08x}")).unwrap_or("—".into())).monospace().small(),
+                        RichText::new(val.map(|v| format!("0x{v:08x}")).unwrap_or("—".into())).monospace().size(11.5),
                     );
                     ui.end_row();
                 }
@@ -952,7 +954,7 @@ fn registers_pane(ui: &mut egui::Ui, sh: &Shared, st: &St) {
                 ui.label(format!("PG14 = {} → {}", (g >> 14) & 1, if (g >> 14) & 1 == 0 { "БУ" } else { "БЗ" }));
             }
             if let Some(f) = get(reg::GPIOF_ODR).filter(|_| pr.project) {
-                ui.label(RichText::new(format!("шина PF: {}", bin_groups(f & 0xFFFF, 16))).monospace().small());
+                ui.label(RichText::new(format!("шина PF: {}", bin_groups(f & 0xFFFF, 16))).monospace().size(11.5));
             }
         });
     });
@@ -984,7 +986,7 @@ fn disasm_pane(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         } else {
             for line in &s.disasm {
                 let hl = line.contains("<-- PC");
-                ui.label(RichText::new(line).monospace().small().color(if hl { p.warn } else { p.fg2 }));
+                ui.label(RichText::new(line).monospace().size(11.5).color(if hl { p.warn } else { p.fg2 }));
             }
         }
     });
@@ -993,7 +995,7 @@ fn disasm_pane(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     card(ui, &p, "Консоль OpenOCD (TCL)", |ui| {
         ui.horizontal(|ui| {
             let resp = ui.add(
-                egui::TextEdit::singleline(&mut st.console_input)
+                line_edit(&mut st.console_input)
                     .desired_width(380.0)
                     .hint_text("например: targets, reg pc, mdw 0x580244d0"),
             );
@@ -1005,12 +1007,12 @@ fn disasm_pane(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         });
         egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
             for l in &s.console {
-                ui.label(RichText::new(l).monospace().small().color(p.fg2));
+                ui.label(RichText::new(l).monospace().size(11.5).color(p.fg2));
             }
             if !s.log.is_empty() {
                 ui.separator();
                 for l in &s.log {
-                    ui.label(RichText::new(l).monospace().small().color(p.muted));
+                    ui.label(RichText::new(l).monospace().size(11.5).color(p.muted));
                 }
             }
         });

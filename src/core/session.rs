@@ -1,6 +1,6 @@
 //! Запись сеанса: лог USART3 и журнал обмена с платой в файлы, чтобы после стенда
 //! было что приложить к протоколу испытаний или разобрать сбой.
-//! Папка: `~/Documents/H7 Studio/sessions/ГГГГ-ММ-ДД_ЧЧ-ММ-СС/` (`log.txt`, `exchange.csv`, `writes.csv`).
+//! Папка: `~/Documents/H7 Studio/sessions/ГГГГ-ММ-ДД_ЧЧ-ММ-СС/` (`log.txt`, `exchange.csv`, `writes.csv`, `watch.csv`).
 
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -11,7 +11,7 @@ pub struct Session {
     log: BufWriter<File>,
     txn: BufWriter<File>,
     writes: BufWriter<File>,
-    scope: BufWriter<File>,
+    watch: BufWriter<File>,
 }
 
 pub fn root() -> PathBuf {
@@ -48,8 +48,9 @@ impl Session {
         let log = f("log.txt")?;
         let _ = writeln!(txn, "time,addr,what,ms,ok,result,tx_hex,rx_hex");
         let _ = writeln!(writes, "time,device,before,requested,readback,status,ms,message");
-        let scope = f("scope.jsonl")?;
-        Ok(Session { dir, log, txn, writes, scope })
+        let mut watch = f("watch.csv")?;
+        let _ = writeln!(watch, "time,device,value,ok");
+        Ok(Session { dir, log, txn, writes, watch })
     }
 
     pub fn log(&mut self, src: &str, line: &str) {
@@ -97,13 +98,13 @@ impl Session {
         let _ = self.writes.flush();
     }
 
-    pub fn point(&mut self, point: &super::scope::Point) -> std::io::Result<()> {
-        serde_json::to_writer(&mut self.scope, point)?;
-        writeln!(self.scope)
+    /// Показание датчика из наблюдения (или текст ошибки при `ok = false`).
+    pub fn watch(&mut self, device: &str, value: &str, ok: bool) -> std::io::Result<()> {
+        writeln!(self.watch, "{},{},{},{}", stamp(), csv(device), csv(value), ok as u8)
     }
 
     pub fn flush(&mut self) {
-        let _ = self.scope.flush();
+        let _ = self.watch.flush();
         let _ = self.log.flush();
         let _ = self.txn.flush();
         let _ = self.writes.flush();

@@ -23,7 +23,6 @@ pub enum View {
     Mcu,
     Memory,
     Rtos,
-    Scope,
     Role,
     Devices,
     Tune,
@@ -38,35 +37,115 @@ pub enum View {
     Settings,
 }
 
-/// (экран, значок, название, подсказка)
-pub const NAV: &[(View, &str, &str, &str)] = &[
-    (View::Overview, "◉", "Связь", "UGCTL → студия → плата: подключение, мост, виртуальная плата"),
-    (View::Code, "✎", "Правка кода", "правка исходников здесь или в редакторе, сборка и прошивка платы по SWD"),
-    (View::Tune, "◐", "Регулировка", "тракт, процесс и пуск — с чтением обратно и откатом"),
-    (View::State, "◔", "Состояние", "лампочки BLOCK_STATE, датчики с графиками, события"),
-    (View::Exchange, "⇄", "Журнал", "команды студии и UGCTL, лог платы, разбор байтов"),
-    (View::Scope, "∿", "Осциллограф", "измерения, события, триггеры и сравнение сеансов"),
-    (View::Trust, "✔", "Подлинность ПО", "подписанный пакет: подлинное / ошибочное / подделка и сверка Flash платы"),
-    (View::Devices, "☷", "Устройства", "READ / WRITE по каждому устройству роли"),
-    (View::Checks, "✓", "Проверки", "шаги START.md автоматически"),
-    (View::Role, "⇅", "Роль и перемычка", "PG14, DD25, адреса БУ / БЗ / UNDEFINED"),
-    (View::Swd, "⚙", "SWD-отладка", "OpenOCD / симулятор: ядро, исходники, регистры, CFSR/HFSR"),
-    (View::Buses, "≣", "Шины и выводы", "что прошивка выставила на шины и стробы"),
-    (View::Board, "▦", "Плата NUCLEO", "выбранная NUCLEO: разъёмы, светодиоды, цепи"),
-    (View::Mcu, "⊞", "Контроллер", "контроллер выбранной платы: структура, шины, такты, выводы"),
-    (View::Memory, "▤", "Память и векторы", "Flash/RAM/D2 ETH DMA/MPU и таблица NVIC"),
-    (View::Rtos, "⟳", "Исполнение", "задачи, стеки, куча, сторож, поток данных"),
-    (View::Proto, "§", "Протокол (Nano)", "справочник device_control.proto, wire-теги и лимиты nanopb"),
-    (View::Log, "☰", "Лог платы", "текстовый лог прошивки USART3"),
-    (View::Settings, "⚒", "Настройки", "адреса, порты, OpenOCD, редактор, прошивка"),
+/// Экран внутри пункта меню: (экран, вкладка, подсказка).
+pub type Tab = (View, &'static str, &'static str);
+
+/// Пункт меню: название и его экраны — один или несколько вкладками.
+pub struct NavItem {
+    pub title: &'static str,
+    pub tabs: &'static [Tab],
+}
+
+const fn item(title: &'static str, tabs: &'static [Tab]) -> NavItem {
+    NavItem { title, tabs }
+}
+
+/// Боковая панель: группы в порядке работы — связь и код, блок БУ / БЗ, железо, остальное.
+pub const NAV: &[(&str, &[NavItem])] = &[
+    (
+        "",
+        &[
+            item(
+                "Связь",
+                &[(View::Overview, "", "что подключено и что делать дальше: плата, виртуальная плата, мост UGCTL")],
+            ),
+            item("Правка кода", &[(View::Code, "", "поправить исходник, собрать, проверить и прошить")]),
+            item("SWD-отладка", &[(View::Swd, "", "шаги по исходнику, точки останова, регистры, разбор сбоя")]),
+        ],
+    ),
+    (
+        "Блок БУ / БЗ",
+        &[
+            item("Регулировка", &[(View::Tune, "", "тракт, процесс и пуск — с чтением обратно и откатом")]),
+            item(
+                "Состояние",
+                &[
+                    (View::State, "Датчики и события", "лампочки BLOCK_STATE, датчики, события"),
+                    (View::Devices, "Все устройства", "READ / WRITE по каждому устройству роли"),
+                ],
+            ),
+            item("Проверки", &[(View::Checks, "", "шаги START.md одной кнопкой")]),
+        ],
+    ),
+    (
+        "Прошивка в работе",
+        &[
+            item(
+                "Журнал",
+                &[
+                    (View::Exchange, "Команды", "команды студии и UGCTL, разбор байтов"),
+                    (View::Log, "Лог платы", "текстовый лог прошивки USART3"),
+                    (View::Proto, "Протокол", "справочник device_control.proto, wire-теги и лимиты nanopb"),
+                ],
+            ),
+            item("Исполнение", &[(View::Rtos, "", "задачи, стеки, куча, сторож, время прохода")]),
+        ],
+    ),
+    (
+        "Плата и чип",
+        &[
+            item(
+                "Плата",
+                &[
+                    (View::Board, "Разъёмы и цепи", "выбранная NUCLEO: разъёмы, светодиоды, цепи"),
+                    (View::Role, "Роль и перемычка", "PG14, DD25, адреса БУ / БЗ / UNDEFINED"),
+                    (View::Buses, "Шины и выводы", "что прошивка выставила на шины и стробы"),
+                ],
+            ),
+            item(
+                "Контроллер",
+                &[
+                    (View::Mcu, "Структура и такты", "структура, шины, такты, выводы"),
+                    (View::Memory, "Память и векторы", "Flash, RAM, ETH DMA, MPU и таблица NVIC"),
+                ],
+            ),
+        ],
+    ),
+    (
+        "Ещё",
+        &[
+            item(
+                "Подлинность ПО",
+                &[(View::Trust, "", "подписанный пакет: подлинное / ошибочное / подделка и сверка Flash платы")],
+            ),
+            item("Настройки", &[(View::Settings, "", "адреса, порты, OpenOCD, редактор, прошивка")]),
+        ],
+    ),
 ];
 
-/// Рабочие экраны — всегда на виду; остальное — в свёрнутом разделе «Инженерам».
-const PRIMARY: usize = 7;
+/// Все экраны в порядке меню.
+pub fn screens() -> impl Iterator<Item = View> {
+    NAV.iter().flat_map(|(_, items)| items.iter()).flat_map(|i| i.tabs.iter()).map(|t| t.0)
+}
+
+/// ⌘1…⌘9 — первые девять видимых пунктов.
+const NAV_KEYS: [egui::Key; 9] = [
+    egui::Key::Num1,
+    egui::Key::Num2,
+    egui::Key::Num3,
+    egui::Key::Num4,
+    egui::Key::Num5,
+    egui::Key::Num6,
+    egui::Key::Num7,
+    egui::Key::Num8,
+    egui::Key::Num9,
+];
 
 pub enum Act {
     Job(Box<Job>),
     Go(View),
+    /// «Связь» с открытой карточкой узла схемы.
+    Link(views::overview::Sel),
     SaveCfg(Box<Config>),
     RefreshPorts,
     Theme(bool),
@@ -130,6 +209,19 @@ impl Shared {
     pub fn discover(&self) {
         self.job(Job::Discover(Role::ALL.iter().map(|r| (*r, self.cfg.addr(*r).to_string())).collect()));
     }
+    /// Есть ли обмен nanopb-TCP: он только у проекта БУ/БЗ и его C-прошивки (или уже подключённой платы).
+    pub fn has_tcp(&self) -> bool {
+        self.cfg.profile().project && (self.cfg.kind().has_exchange() || self.connected())
+    }
+    /// Нужен ли экран с выбранной платой, прошивкой и настройками.
+    pub fn visible(&self, v: View) -> bool {
+        match v {
+            View::Tune | View::State | View::Devices | View::Checks => self.has_tcp(),
+            View::Role | View::Buses => self.cfg.profile().project,
+            View::Trust => self.cfg.trust_enabled,
+            _ => true,
+        }
+    }
     /// WRITE разрешён: виртуальная плата, предохранитель выключен или снят для этой платы.
     pub fn write_allowed(&self) -> bool {
         self.st.link.is_some()
@@ -147,7 +239,6 @@ pub struct ViewState {
     pub memory: views::memory::St,
     pub rtos: views::rtos::St,
     pub code: views::code::St,
-    pub scope: views::scope::St,
     pub assistant: views::assistant::Panel,
     pub devices: views::devices::St,
     pub tune: views::tune::St,
@@ -186,6 +277,10 @@ impl App {
                 cfg.fw_kind = k;
             }
         }
+        // Снимки как в узком окне: APP_ZOOM=1.3
+        if let Some(z) = std::env::var("APP_ZOOM").ok().and_then(|s| s.parse().ok()) {
+            cc.egui_ctx.set_zoom_factor(z);
+        }
         theme::install_fonts(&cc.egui_ctx);
         let pal = Pal::get(cfg.dark);
         theme::apply(&cc.egui_ctx, &pal);
@@ -201,13 +296,28 @@ impl App {
         if cfg.bridge_on {
             worker.send(Job::Bridge(Some(cfg.bridge_spec())));
         }
-        let shots = crate::shots::Shots::from_env();
+        let sh = Shared {
+            st: State::default(),
+            ports: serial::list_ports(),
+            cfg: cfg.clone(),
+            pal,
+            view: View::Overview,
+            armed_link: None,
+            acts: RefCell::new(vec![]),
+        };
+        let shots = crate::shots::Shots::from_env(screens().filter(|v| sh.visible(*v)).collect());
         if cfg.record_session && shots.is_none() {
             worker.send(Job::Record(true));
         }
-        if shots.is_some() && cfg.kind().is_rust() {
+        if std::env::var_os("APP_SHOTS_OFFLINE").is_some() {
+            // снимки без платы: первый запуск
+        } else if shots.is_some() && cfg.kind().is_rust() {
             // Rust-прошивка: обмена нет, показываем плату, лог и команды VCP.
-            worker.send(Job::ConnectVirtual { port: cfg.vboard_port, pg14: cfg.vboard_pg14, fw_dir: cfg.fw_dir.clone() });
+            worker.send(Job::ConnectVirtual {
+                port: cfg.vboard_port,
+                pg14: cfg.vboard_pg14,
+                fw_dir: cfg.fw_dir.clone(),
+            });
             for c in ["v", "r", "s"] {
                 worker.send(Job::LogSend(c.into()));
             }
@@ -261,15 +371,7 @@ impl App {
             }
         }
         App {
-            sh: Shared {
-                st: State::default(),
-                ports: serial::list_ports(),
-                cfg,
-                pal,
-                view: View::Overview,
-                armed_link: None,
-                acts: RefCell::new(vec![]),
-            },
+            sh,
             vs: ViewState {
                 // APP_SHOTS_TRUST=<пакет>::<ключ> — снимок экрана «Подлинность ПО» с проверенным пакетом.
                 trust: std::env::var("APP_SHOTS_TRUST")
@@ -297,6 +399,8 @@ impl App {
 
     fn toast(&mut self, tone: Tone, text: String) {
         let secs = if tone == Tone::Err { 8 } else { 4 };
+        // повтор того же сообщения продлевает показ, а не плодит плашки
+        self.toasts.retain(|t| t.text != text);
         self.toasts.push(ToastMsg { tone, text, until: Instant::now() + Duration::from_secs(secs) });
         if self.toasts.len() > 5 {
             self.toasts.remove(0);
@@ -306,8 +410,8 @@ impl App {
     fn run(&mut self, ctx: &egui::Context, a: Act) {
         match a {
             Act::Job(j) => self.worker.send(*j),
-            Act::Go(View::Trust) if !self.sh.cfg.trust_enabled => {}
-            Act::Go(v) => self.sh.view = v,
+            Act::Go(v) if self.sh.visible(v) => self.sh.view = v,
+            Act::Go(_) => {}
             Act::SaveCfg(c) => {
                 if c.fw_dir != self.sh.cfg.fw_dir || c.kind() != self.sh.cfg.kind() {
                     self.worker.send(Job::Image(None));
@@ -345,6 +449,10 @@ impl App {
                 self.sh.cfg = *c;
                 self.sh.cfg.save();
                 self.toast(Tone::Ok, "Настройки сохранены".into());
+            }
+            Act::Link(sel) => {
+                self.vs.overview.sel = sel;
+                self.sh.view = View::Overview;
             }
             Act::RefreshPorts => self.sh.ports = serial::list_ports(),
             Act::Assistant => {
@@ -450,89 +558,46 @@ impl App {
                     ui.label(RichText::new("H7 Studio").size(17.0).strong().color(p.fg));
                     board_switch(ui, sh);
                     ui.add_space(12.0);
-                    let link = sh.st.link.as_deref().map(|a| {
-                        if sh.st.link_virtual {
-                            format!("{a} · виртуальная")
-                        } else {
-                            a.to_string()
-                        }
-                    });
-                    if let Some(rc) = sh.st.reconnect.as_ref().filter(|_| link.is_none()) {
-                        ui.spinner();
-                        if chip(ui, &p, "Плата", &format!("переподключение к {} · попытка {}", rc.addr, rc.attempts + 1), false)
-                            .on_hover_text(format!("Последняя ошибка: {}\nНажмите, чтобы открыть «Связь»", rc.last_err))
-                            .clicked()
-                        {
-                            sh.act(Act::Go(View::Overview));
-                        }
-                    } else if chip(ui, &p, "Плата", link.as_deref().unwrap_or("нет"), link.is_some()).clicked() {
-                        sh.act(Act::Go(View::Overview));
+                    if sh.has_tcp() || sh.connected() {
+                        board_chip(ui, sh);
                     }
-                    if link.is_some() {
-                        let q = &sh.st.link_q;
-                        let c = if q.last_ms > 200.0 || q.err > 0 { p.warn } else { p.ok };
-                        let mut text = format!("{:.1} мс", q.last_ms);
-                        if q.reconnects > 0 {
-                            text.push_str(&format!(" · ⟲{}", q.reconnects));
-                        }
-                        ui.label(RichText::new(text).monospace().size(12.0).color(c)).on_hover_text(format!(
-                            "Время ответа: последнее {:.1} мс, среднее {:.1} мс, максимум {:.1} мс\nОбменов {}, ошибок {}, автопереподключений {}",
-                            q.last_ms, q.avg_ms, q.max_ms, q.ok, q.err, q.reconnects
-                        ));
-                        if !sh.st.link_virtual && sh.cfg.write_guard {
-                            let armed = sh.write_allowed();
-                            let (t, c) = if armed { ("🔓 запись разрешена", p.warn) } else { ("🔒 запись закрыта", p.muted) };
-                            if ui
-                                .add(egui::Button::new(RichText::new(t).size(12.0).color(c)).corner_radius(12))
-                                .on_hover_text("Предохранитель WRITE на настоящей плате. Нажмите, чтобы переключить.")
-                                .clicked()
-                            {
-                                sh.act(Act::Arm(!armed));
-                            }
-                        }
+                    let log = sh.st.log_port.as_deref().map(short_port).or(sh.st.vboard.map(|_| "виртуальный"));
+                    let tip = if log.is_some() { "Лог USART3 платы" } else { "Лог USART3 не открыт. Нажмите, чтобы выбрать порт на экране «Связь»" };
+                    if chip(ui, &p, "Лог", log).on_hover_text(tip).clicked() {
+                        sh.act(if log.is_some() { Act::Go(View::Log) } else { Act::Link(views::overview::Sel::Studio) });
                     }
-                    if let Some(r) = sh.st.board_role() {
-                        let c = match r {
-                            Role::Undefined => p.err,
-                            _ => p.ok,
-                        };
-                        crate::widgets::badge(ui, &p, &format!("роль {}", r.name()), c);
-                    }
-                    let lp = sh.st.log_port.as_deref();
-                    if chip(
-                        ui,
-                        &p,
-                        "USART3",
-                        lp.unwrap_or(if sh.st.vboard.is_some() { "виртуальный" } else { "нет" }),
-                        lp.is_some() || sh.st.vboard.is_some(),
-                    )
-                    .clicked()
-                    {
-                        sh.act(Act::Go(View::Log));
-                    }
-                    let (bv, bok) = match (&sh.st.bridge, &sh.st.bridge_err) {
-                        (Some(_), _) => (format!("мост · {}", sh.st.bridge_n), true),
-                        (None, Some(_)) => ("порт занят".to_string(), false),
-                        _ => ("мост выкл".to_string(), false),
-                    };
-                    if chip(ui, &p, "UGCTL", &bv, bok)
-                        .on_hover_text(match &sh.st.bridge {
-                            Some(d) => format!("H7 Studio — сервер для UGCTL вместо узла: {d}. Запросов UGCTL: {}. Подробно — на экране «Связь».", sh.st.bridge_n),
-                            None => "Мост для UGCTL выключен. Включить — на экране «Связь».".into(),
+                    if sh.has_tcp() {
+                        let n = sh.st.bridge.as_ref().map(|_| format!("{} запросов", sh.st.bridge_n));
+                        let r = chip(ui, &p, if sh.st.bridge_err.is_some() { "UGCTL: порт занят" } else { "UGCTL" }, n.as_deref());
+                        if r.on_hover_text(match &sh.st.bridge {
+                            Some(d) => format!("H7 Studio — сервер для UGCTL вместо узла: {d}."),
+                            None => "Мост для UGCTL выключен. Нажмите, чтобы включить на экране «Связь».".into(),
                         })
                         .clicked()
-                    {
-                        sh.act(Act::Go(View::Overview));
+                        {
+                            sh.act(Act::Link(views::overview::Sel::Ugctl));
+                        }
                     }
-                    let swd = sh.st.swd.as_ref().map(|s| format!("{} · {}", s.desc, s.state));
-                    if chip(ui, &p, "SWD", swd.as_deref().unwrap_or("нет"), swd.is_some()).clicked() {
+                    let swd = sh.st.swd.as_ref().map(|s| s.state.clone());
+                    let tip = sh.st.swd.as_ref().map_or("SWD не подключён. Нажмите, чтобы открыть отладку".into(), |s| s.desc.clone());
+                    if chip(ui, &p, "SWD", swd.as_deref()).on_hover_text(tip).clicked() {
                         sh.act(Act::Go(View::Swd));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("ИИ-помощник").clicked() { sh.act(Act::Assistant); }
                         let dark = sh.cfg.dark;
-                        if ui.button(if dark { "☀ Светлая" } else { "☾ Тёмная" }).clicked() {
+                        if ui
+                            .button(if dark { "☀" } else { "☾" })
+                            .on_hover_text(if dark { "Светлая тема" } else { "Тёмная тема" })
+                            .clicked()
+                        {
                             sh.act(Act::Theme(!dark));
+                        }
+                        if ui
+                            .button(RichText::new("✦ ИИ-помощник").color(p.accent))
+                            .on_hover_text("Снимок связи, сборки, лога и выбранных строк кода — для Cursor, Codex, Ollama или OpenAI")
+                            .clicked()
+                        {
+                            sh.act(Act::Assistant);
                         }
                         if let Some(b) = &sh.st.busy {
                             ui.spinner();
@@ -551,47 +616,53 @@ impl App {
             .exact_width(212.0)
             .frame(egui::Frame::new().fill(p.bg2).inner_margin(egui::Margin::symmetric(8, 10)))
             .show(ctx, |ui| {
-                let item = |ui: &mut egui::Ui, (v, icon, title, hint): &(View, &str, &str, &str), big: bool| {
-                    let sel = sh.view == *v || (*v == View::Exchange && sh.view == View::Log);
-                    let text =
-                        RichText::new(format!("{icon}  {title}")).size(if big { 15.0 } else { 13.0 }).color(if sel {
-                            p.accent
-                        } else if big {
-                            p.fg
-                        } else {
-                            p.fg2
-                        });
-                    let b = egui::Button::selectable(sel, text);
-                    if ui.add_sized([196.0, if big { 36.0 } else { 26.0 }], b).on_hover_text(*hint).clicked() {
-                        sh.act(Act::Go(*v));
-                    }
-                };
-                for n in NAV[..PRIMARY].iter().filter(|n| n.0 != View::Trust || sh.cfg.trust_enabled) {
-                    item(ui, n, true);
-                }
-                ui.add_space(10.0);
-                let eng = &NAV[PRIMARY..NAV.len() - 2];
-                let in_eng = eng.iter().any(|n| n.0 == sh.view);
-                egui::CollapsingHeader::new(RichText::new("Инженерам").color(p.muted))
-                    .id_salt("eng")
-                    .default_open(in_eng)
-                    .open(in_eng.then_some(true))
-                    .show(ui, |ui| {
-                        for n in eng {
-                            item(ui, n, false);
+                egui::TopBottomPanel::bottom("nav_foot")
+                    .frame(egui::Frame::new())
+                    .show_separator_line(false)
+                    .show_inside(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let mut line = format!("v{}", env!("CARGO_PKG_VERSION"));
+                        if !vboard::AVAILABLE {
+                            line += " · без встроенной прошивки";
                         }
+                        ui.label(RichText::new(line).small().color(p.muted));
+                        ui.label(RichText::new("Developer Kurein MN").small().color(p.muted));
+                        ui.hyperlink_to(
+                            RichText::new("github.com/maximkurein/H7-Studio").small(),
+                            "https://github.com/maximkurein/H7-Studio",
+                        );
                     });
-                ui.add_space(6.0);
-                item(ui, &NAV[NAV.len() - 1], false);
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    ui.hyperlink_to(
-                        RichText::new("github.com/maximkurein/H7-Studio").small(),
-                        "https://github.com/maximkurein/H7-Studio",
-                    );
-                    ui.label(RichText::new("Developer Kurein MN").small().color(p.muted));
-                    ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).small().color(p.muted));
-                    if !vboard::AVAILABLE {
-                        ui.label(RichText::new("без встроенной прошивки").small().color(p.muted));
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let mut n = 0;
+                    for (group, items) in NAV {
+                        let mut head = !group.is_empty();
+                        for it in items.iter() {
+                            let Some(first) = it.tabs.iter().find(|t| sh.visible(t.0)) else { continue };
+                            if std::mem::take(&mut head) {
+                                ui.add_space(12.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(10.0);
+                                    ui.label(RichText::new(*group).small().color(p.muted));
+                                });
+                            }
+                            let sel = it.tabs.iter().any(|t| t.0 == sh.view);
+                            let key =
+                                NAV_KEYS.get(n).map(|k| egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, *k));
+                            n += 1;
+                            let hint =
+                                it.tabs.iter().filter(|t| sh.visible(t.0)).map(|t| t.2).collect::<Vec<_>>().join("\n");
+                            let tip = match &key {
+                                Some(k) => format!("{hint}  ({})", ctx.format_shortcut(k)),
+                                None => hint,
+                            };
+                            let pressed = key.is_some_and(|k| ui.input_mut(|i| i.consume_shortcut(&k)));
+                            if (nav_item(ui, &p, first.0, it.title, sel).on_hover_text(tip).clicked() || pressed)
+                                && !sel
+                            {
+                                sh.act(Act::Go(first.0));
+                            }
+                        }
                     }
                 });
             });
@@ -641,6 +712,10 @@ impl eframe::App for App {
             }
         }
         self.refresh();
+        // сменили плату или прошивку — экрана может больше не быть
+        if !self.sh.visible(self.sh.view) {
+            self.sh.view = View::Overview;
+        }
         let w = self.sh.write_allowed() && !self.sh.cfg.bridge_read_only;
         if self.bridge_writes != Some(w) {
             self.bridge_writes = Some(w);
@@ -660,6 +735,7 @@ impl eframe::App for App {
             .show(ctx, |ui| {
                 let sh = &self.sh;
                 let vs = &mut self.vs;
+                tab_strip(ui, sh);
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match sh.view {
                     View::Overview => views::overview::show(ui, sh, &mut vs.overview),
                     View::State => views::state::show(ui, sh, &mut vs.tune),
@@ -672,13 +748,11 @@ impl eframe::App for App {
                     View::Tune => views::tune::show(ui, sh, &mut vs.tune),
                     View::Exchange => views::exchange::show(ui, sh, &mut vs.exchange),
                     View::Proto => views::proto::show(ui, sh, &mut vs.proto),
-                    View::Scope => views::scope::show(ui, sh, &mut vs.scope),
                     View::Code => views::code::show(ui, sh, &mut vs.code),
                     View::Buses => views::buses::show(ui, sh),
                     View::Log => views::log::show(ui, sh, &mut vs.log),
                     View::Checks => views::checks::show(ui, sh),
                     View::Swd => views::swd::show(ui, sh, &mut vs.swd),
-                    View::Trust if !sh.cfg.trust_enabled => views::overview::show(ui, sh, &mut vs.overview),
                     View::Trust => views::trust::show(ui, sh, &mut vs.trust),
                     View::Settings => views::settings::show(ui, sh, &mut vs.settings),
                 });
@@ -705,6 +779,134 @@ impl eframe::App for App {
             self.sh.cfg.save();
         }
     }
+}
+
+/// Вкладки экранов одного пункта меню.
+fn tab_strip(ui: &mut egui::Ui, sh: &Shared) {
+    let Some(it) = NAV.iter().flat_map(|(_, i)| i.iter()).find(|i| i.tabs.iter().any(|t| t.0 == sh.view)) else {
+        return;
+    };
+    let tabs: Vec<_> = it.tabs.iter().filter(|t| sh.visible(t.0)).collect();
+    if tabs.len() < 2 {
+        return;
+    }
+    let names: Vec<_> = tabs.iter().map(|t| t.1).collect();
+    let cur = tabs.iter().position(|t| t.0 == sh.view).unwrap_or(0);
+    if let Some(i) = crate::kit::segments(ui, &sh.pal, &names, cur) {
+        sh.act(Act::Go(tabs[i].0));
+    }
+    ui.add_space(8.0);
+}
+
+/// Пункт меню: значок, название слева, полоска у открытого экрана.
+fn nav_item(ui: &mut egui::Ui, p: &Pal, view: View, title: &str, sel: bool) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
+    r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, sel, title));
+    let hot = r.hovered() || r.has_focus();
+    let painter = ui.painter();
+    if sel || hot {
+        painter.rect_filled(rect, 7.0, theme::mix(p.accent, if sel { 20.0 } else { 8.0 }, p.bg2));
+    }
+    if sel {
+        let bar = egui::Rect::from_min_size(rect.min + egui::vec2(0.0, 7.0), egui::vec2(3.0, rect.height() - 14.0));
+        painter.rect_filled(bar, 1.5, p.accent);
+    }
+    let icon = egui::Rect::from_center_size(rect.left_center() + egui::vec2(20.0, 0.0), egui::Vec2::splat(16.0));
+    crate::icons::paint(painter, icon, view, if sel { p.accent } else { p.muted });
+    painter.text(
+        rect.left_center() + egui::vec2(38.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        title,
+        egui::FontId::proportional(14.0),
+        if sel || hot { p.fg } else { p.fg2 },
+    );
+    r
+}
+
+/// `/dev/cu.usbmodem1103` → `usbmodem1103`.
+fn short_port(port: &str) -> &str {
+    let name = port.rsplit('/').next().unwrap_or(port);
+    name.strip_prefix("cu.").unwrap_or(name)
+}
+
+/// Связь с платой в шапке: роль, время ответа, замок записи; адрес и подробности — в подсказке.
+fn board_chip(ui: &mut egui::Ui, sh: &Shared) {
+    let p = sh.pal;
+    let Some(addr) = &sh.st.link else {
+        let r = match &sh.st.reconnect {
+            Some(rc) => {
+                ui.spinner();
+                chip(ui, &p, &format!("Плата: попытка {}", rc.attempts + 1), None)
+                    .on_hover_text(format!("Переподключение к {}\nПоследняя ошибка: {}", rc.addr, rc.last_err))
+            }
+            None => {
+                chip(ui, &p, "Плата", None).on_hover_text("Не подключена. Нажмите, чтобы подключить на экране «Связь»")
+            }
+        };
+        if r.clicked() {
+            sh.act(Act::Link(views::overview::Sel::Board));
+        }
+        return;
+    };
+    let q = &sh.st.link_q;
+    let role = sh.st.board_role();
+    let mut text = role.map_or("роль ?", |r| r.name()).to_string();
+    if sh.st.link_virtual {
+        text += " · виртуальная";
+    }
+    text += &format!(" · {:.1} мс", q.last_ms);
+    let r = chip(ui, &p, "Плата", Some(&text)).on_hover_text(format!(
+        "{addr}\nВремя ответа: последнее {:.1} мс, среднее {:.1} мс, максимум {:.1} мс\nОбменов {}, ошибок {}, автопереподключений {}",
+        q.last_ms, q.avg_ms, q.max_ms, q.ok, q.err, q.reconnects
+    ));
+    if r.clicked() {
+        sh.act(Act::Link(views::overview::Sel::Board));
+    }
+    if role == Some(Role::Undefined) {
+        crate::widgets::badge(ui, &p, "роль не определена", p.err);
+    }
+    if !sh.st.link_virtual && sh.cfg.write_guard {
+        let armed = sh.write_allowed();
+        let (t, c) = if armed {
+            ("🔓 запись разрешена", p.warn)
+        } else {
+            ("🔒 запись закрыта", p.muted)
+        };
+        if ui
+            .add(egui::Button::new(RichText::new(t).size(12.0).color(c)).corner_radius(12))
+            .on_hover_text("Предохранитель WRITE на настоящей плате. Нажмите, чтобы переключить.")
+            .clicked()
+        {
+            sh.act(Act::Arm(!armed));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn every_screen_is_reachable_and_fits_the_board() {
+    use crate::core::boards::BoardId;
+    let all: Vec<_> = screens().collect();
+    for (i, v) in all.iter().enumerate() {
+        assert!(!all[..i].contains(v), "{v:?} в меню дважды");
+    }
+    let mut sh = Shared {
+        st: State::default(),
+        ports: vec![],
+        cfg: Config { fw_kind: "c".into(), ..Config::default() },
+        pal: Pal::get(true),
+        view: View::Overview,
+        armed_link: None,
+        acts: RefCell::default(),
+    };
+    assert!(all.iter().all(|v| sh.visible(*v)), "у H743 с C-прошивкой видно всё");
+    sh.cfg.fw_kind = "rust-async".into();
+    assert!(!sh.visible(View::Tune) && sh.visible(View::Role), "у Rust нет обмена по TCP");
+    sh.cfg.switch_board(BoardId::F767);
+    for v in [View::Tune, View::State, View::Devices, View::Checks, View::Role, View::Buses] {
+        assert!(!sh.visible(v), "{v:?} относится к проекту БУ/БЗ");
+    }
+    assert!(sh.visible(View::Log) && sh.visible(View::Proto) && sh.visible(View::Code));
 }
 
 #[cfg(test)]

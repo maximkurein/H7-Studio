@@ -38,7 +38,8 @@ fn kind_text(d: &Config, k: EditorKind) -> String {
 pub fn editor_picker(ui: &mut egui::Ui, p: &crate::theme::Pal, d: &mut Config) -> bool {
     let mut changed = false;
     ui.vertical(|ui| {
-        egui::ComboBox::from_id_salt("editor-kind")
+        let found = editor::chosen(d, None);
+        let combo = egui::ComboBox::from_id_salt("editor-kind")
             .width(240.0)
             .selected_text(kind_text(d, d.editor_kind))
             .show_ui(ui, |ui| {
@@ -58,12 +59,16 @@ pub fn editor_picker(ui: &mut egui::Ui, p: &crate::theme::Pal, d: &mut Config) -
             _ => None,
         };
         if let Some((text, hint_text)) = field {
-            changed |= ui.add(egui::TextEdit::singleline(text).desired_width(420.0).hint_text(hint_text)).changed();
+            changed |= ui.add(line_edit(text).desired_width(420.0).hint_text(hint_text)).changed();
         }
-        let note = match editor::chosen(d, None) {
+        // путь найденного редактора — в подсказке, на экране только то, что требует внимания
+        let note = match found {
             Some(e) if e.kind == EditorKind::Custom => "Своя команда: {file} — путь, {line} — строка.".to_string(),
             Some(e) if !e.jumps_to_line() => format!("{}: откроет файл, без перехода к строке.", e.kind.label()),
-            Some(e) => format!("{}: {}", e.kind.label(), e.exe),
+            Some(e) => {
+                combo.response.on_hover_text(format!("{}: {}", e.kind.label(), e.exe));
+                return;
+            }
             None => "Редактор не найден: выберите другой или укажите путь.".into(),
         };
         ui.label(RichText::new(note).small().color(p.muted));
@@ -73,7 +78,12 @@ pub fn editor_picker(ui: &mut egui::Ui, p: &crate::theme::Pal, d: &mut Config) -
 
 pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     let p = sh.pal;
-    h1(ui, &p, "Настройки", "Хранятся в config.json студии. Адреса по умолчанию — как в прошивке (board_role.c).");
+    crate::kit::title(
+        ui,
+        &p,
+        "Настройки",
+        "Хранятся в config.json студии. Адреса по умолчанию — как в прошивке (board_role.c).",
+    );
     if st.draft.is_none() {
         st.args = sh.cfg.ocd.args.join(" ");
         st.draft = Some(sh.cfg.clone());
@@ -99,13 +109,13 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     card(ui, &p, "Связь с платой (адреса БУ / БЗ)", |ui| {
         egui::Grid::new("s1").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
             ui.label("БУ (PG14 = 0)");
-            ui.text_edit_singleline(&mut d.addr_bu);
+            ui.add(line_edit(&mut d.addr_bu));
             ui.end_row();
             ui.label("БЗ (PG14 = 1)");
-            ui.text_edit_singleline(&mut d.addr_bz);
+            ui.add(line_edit(&mut d.addr_bz));
             ui.end_row();
             ui.label("UNDEFINED (сервисный)");
-            ui.text_edit_singleline(&mut d.addr_undef);
+            ui.add(line_edit(&mut d.addr_undef));
             ui.end_row();
             ui.label("Таймаут ответа, мс");
             ui.add(egui::DragValue::new(&mut d.timeout_ms).range(100..=10_000));
@@ -147,13 +157,13 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             ui.end_row();
             ui.label("UGCTL Server Node (порт управления)");
             ui.add(
-                egui::TextEdit::singleline(&mut d.node_addr)
+                line_edit(&mut d.node_addr)
                     .desired_width(220.0)
                     .hint_text("127.0.0.1:50050 — спрашивается только при конфликте"),
             );
             ui.end_row();
             ui.label("control_token узла");
-            ui.add(egui::TextEdit::singleline(&mut d.node_token).desired_width(220.0).password(true));
+            ui.add(line_edit(&mut d.node_token).desired_width(220.0).password(true));
             ui.end_row();
         });
         ui.horizontal(|ui| {
@@ -167,10 +177,10 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     card(ui, &p, "OpenOCD", |ui| {
         egui::Grid::new("s2").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
             ui.label("Программа");
-            ui.text_edit_singleline(&mut d.ocd.exe);
+            ui.add(line_edit(&mut d.ocd.exe));
             ui.end_row();
             ui.label("Аргументы");
-            ui.add(egui::TextEdit::singleline(&mut st.args).desired_width(520.0));
+            ui.add(line_edit(&mut st.args).desired_width(520.0));
             ui.end_row();
             ui.label("Подключение под сбросом");
             ui.checkbox(&mut d.ocd.under_reset, "NRST");
@@ -189,9 +199,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     card(ui, &p, "Код прошивки и редактор", |ui| {
         egui::Grid::new("s3").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
             ui.label("Папка прошивки");
-            ui.add(
-                egui::TextEdit::singleline(&mut d.fw_dir).desired_width(520.0).hint_text("Авто — самая свежая версия"),
-            );
+            ui.add(line_edit(&mut d.fw_dir).desired_width(520.0).hint_text("Авто — самая свежая версия"));
             ui.end_row();
             ui.label("Вид прошивки");
             ui.horizontal(|ui| {
@@ -208,7 +216,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
             ui.end_row();
             ui.label("ELF для SWD");
             let hint = d.kind().default_elf().unwrap_or_else(|| "путь к .elf из make / CubeIDE".into());
-            ui.add(egui::TextEdit::singleline(&mut d.elf_path).desired_width(520.0).hint_text(hint));
+            ui.add(line_edit(&mut d.elf_path).desired_width(520.0).hint_text(hint));
             ui.end_row();
             ui.label("Открывать в");
             editor_picker(ui, &p, d);
@@ -244,7 +252,11 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                     RichText::new(format!(
                         "В этой папке нет вида «{}»: нужен {}.",
                         kind.label(),
-                        if kind.is_rust() { format!("{}/Cargo.toml", kind.crate_dir().unwrap_or_default()) } else { "app/app_main.c или Core/Src/main.c".into() }
+                        if kind.is_rust() {
+                            format!("{}/Cargo.toml", kind.crate_dir().unwrap_or_default())
+                        } else {
+                            "app/app_main.c или Core/Src/main.c".into()
+                        }
                     ))
                     .small()
                     .color(p.warn),
@@ -271,7 +283,11 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
                 );
             }
         } else {
-            ui.label(RichText::new("В указанной папке нет app/app_main.c, Core/Src/main.c и rust/<вариант>/Cargo.toml.").small().color(p.warn));
+            ui.label(
+                RichText::new("В указанной папке нет app/app_main.c, Core/Src/main.c и rust/<вариант>/Cargo.toml.")
+                    .small()
+                    .color(p.warn),
+            );
         }
     });
     ui.add_space(8.0);

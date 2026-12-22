@@ -422,7 +422,7 @@ fn adjust_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, allowed: bool) {
             egui::Frame::new().fill(p.panel2).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 6)).show(
                 ui,
                 |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(format!("{} · {}", nice(id), short(id))).strong())
                             .on_hover_text(format!("{id}\n{what}"));
                         ui.label(
@@ -435,10 +435,11 @@ fn adjust_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, allowed: bool) {
                             .color(p.muted),
                         )
                         .on_hover_text("Значение округляется до шага и не выходит за диапазон ещё в студии; прошивка 1.1+ отвечает ошибкой на значения вне диапазона.");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // без прижатия вправо: на узком окне строка переносится, а не наезжает
+                        {
                             let txt =
                                 cur.map(|c| format!("на плате {} дБ", fmt_value(c))).unwrap_or("на плате ?".into());
-                            ui.label(RichText::new(txt).monospace().color(p.fg2));
+                            ui.add(egui::Label::new(RichText::new(txt).monospace().color(p.fg2)).extend());
                             if ui.small_button("READ").clicked() {
                                 sh.job(Job::Command {
                                     device: id.into(),
@@ -451,10 +452,10 @@ fn adjust_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, allowed: bool) {
                                     sh.act(Act::Watch(w));
                                 }
                             }
-                        });
+                        }
                     });
                     ui.add_enabled_ui(allowed && !busy, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             for (lbl, d) in [("−5", -5.0), ("−1", -1.0), ("−шаг", -step)] {
                                 if ui.button(lbl).on_hover_text(format!("{} дБ", fmt_value(d as f64))).clicked() {
                                     *v = catalog::att_snap(id, *v + d);
@@ -570,11 +571,7 @@ fn adjust_card(ui: &mut egui::Ui, sh: &Shared, st: &mut St, allowed: bool) {
                     ui.label(RichText::new("генератор G1").monospace()).on_hover_text(format!(
                         "{gen}: 4 байта слова синтезатора по SPI_G1 + LE (по умолчанию 00 40 00 00)"
                     ));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut st.sd_word)
-                            .desired_width(110.0)
-                            .font(egui::TextStyle::Monospace),
-                    );
+                    ui.add(line_edit(&mut st.sd_word).desired_width(110.0).font(egui::TextStyle::Monospace));
                     let bytes = frame::parse_hex(&st.sd_word).ok().filter(|b| b.len() == 4);
                     if ui
                         .add_enabled(
@@ -638,7 +635,7 @@ fn journal_card(ui: &mut egui::Ui, sh: &Shared, allowed: bool) {
             hint(ui, &p, "Здесь появится каждая запись: значение до, заданное, прочитанное обратно и кнопка отката.");
             return;
         }
-        egui::ScrollArea::vertical().id_salt("writes").max_height(260.0).show(ui, |ui| {
+        egui::ScrollArea::both().id_salt("writes").max_height(260.0).show(ui, |ui| {
             egui::Grid::new("wj").striped(true).num_columns(8).spacing([12.0, 4.0]).show(ui, |ui| {
                 for h in ["время", "кто", "устройство", "было", "задано", "стало", "итог", ""]
                 {
@@ -646,7 +643,7 @@ fn journal_card(ui: &mut egui::Ui, sh: &Shared, allowed: bool) {
                 }
                 ui.end_row();
                 for w in sh.st.writes.iter().rev() {
-                    ui.label(RichText::new(crate::fmt::clock(w.t)).monospace().small().color(p.muted));
+                    ui.label(RichText::new(crate::fmt::clock(w.t)).monospace().size(11.5).color(p.muted));
                     match &w.by {
                         Some(peer) => {
                             ui.label(RichText::new("UGCTL").small().color(p.warn))
@@ -666,7 +663,13 @@ fn journal_card(ui: &mut egui::Ui, sh: &Shared, allowed: bool) {
                         Some(false) => ("расходится".into(), p.err),
                         None => (format!("{} мс", w.ms as u32), p.muted),
                     };
-                    ui.scope(|ui| badge(ui, &p, &t, c)).response.on_hover_text(&w.message);
+                    ui.scope(|ui| {
+                        // в ячейке сетки ширина прошлого кадра: без запаса плашка перенесёт слово
+                        ui.set_min_width(76.0);
+                        badge(ui, &p, &t, c)
+                    })
+                    .response
+                    .on_hover_text(&w.message);
                     let back = w.before.filter(|_| catalog::payload_for(&w.device, 0.0).is_some());
                     if let Some(b) = back {
                         if ui
@@ -978,7 +981,7 @@ pub(crate) fn events_card(ui: &mut egui::Ui, sh: &Shared, allowed: bool) {
             ui.end_row();
             for e in ev.iter().rev() {
                 ui.label(RichText::new(e.seq.to_string()).monospace().color(p.muted));
-                ui.label(RichText::new(bi::wall(e.t_ms)).monospace().small());
+                ui.label(RichText::new(bi::wall(e.t_ms)).monospace().size(11.5));
                 ui.label(format!("0x{:02x} {}", e.code, bi::event_name(e.code)));
                 let c = match e.severity {
                     0 => p.ok,
@@ -986,7 +989,7 @@ pub(crate) fn events_card(ui: &mut egui::Ui, sh: &Shared, allowed: bool) {
                     _ => p.err,
                 };
                 badge(ui, &p, bi::severity_name(e.severity), c);
-                ui.label(RichText::new(format!("0x{:08x}", e.detail)).monospace().small());
+                ui.label(RichText::new(format!("0x{:08x}", e.detail)).monospace().size(11.5));
                 ui.end_row();
             }
         });

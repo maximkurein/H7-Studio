@@ -21,7 +21,7 @@ pub enum Sel {
 
 #[derive(Default)]
 pub struct St {
-    sel: Sel,
+    pub sel: Sel,
 }
 
 pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
@@ -32,42 +32,25 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         "Связь",
         "Команды к C-плате — по Ethernet (nanopb-TCP), лог — по ST-Link VCP (USART3), отладка — по SWD. Выбор профиля не меняет прошивку на плате. Для UGCTL можно включить мост.",
     );
+    next_card(ui, sh);
+    ui.add_space(8.0);
     card(ui, &p, "", |ui| {
         route(ui, sh);
-        pipeline(ui, sh, &mut st.sel);
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            if primary(ui, &p, "⌕ Найти плату")
-                .on_hover_text("Опросить адреса БУ, БЗ и UNDEFINED сразу и подключиться к ответившей")
-                .clicked()
-            {
-                sh.discover();
-            }
-            if (vboard::AVAILABLE || editor::resolve_fw_dir(&sh.cfg).is_some())
-                && !sh.st.link_virtual
-                && ui
-                    .button("▶ Виртуальная плата")
-                    .on_hover_text("Тот же код прошивки внутри студии — без железа")
-                    .clicked()
-            {
-                sh.connect_virtual();
-            }
-            if sh.connected() {
-                if ui.button("⟳ Статус").on_hover_text("GetBlockStatus").clicked() {
-                    sh.job(Job::Status);
-                }
-                if ui.button("Отключиться").clicked() {
-                    sh.job(Job::Disconnect);
-                }
-            }
-            if let Some(rc) = &sh.st.reconnect {
-                ui.spinner();
-                ui.label(RichText::new(format!("жду плату {} · попытка {}", rc.addr, rc.attempts + 1)).color(p.warn));
-            }
-        });
+        if sh.cfg.profile().project {
+            pipeline(ui, sh, &mut st.sel);
+        }
     });
     alerts(ui, sh);
     ui.add_space(8.0);
+    if !sh.cfg.profile().project {
+        // учебной плате нужны только лог и SWD
+        ports_card(ui, sh);
+        if sh.cfg.bridge_on {
+            ui.add_space(8.0);
+            bridge_panel(ui, sh);
+        }
+        return;
+    }
     if let Some(i) = segments(ui, &p, &["UGCTL", "Студия", "Плата"], st.sel as usize) {
         st.sel = [Sel::Ugctl, Sel::Studio, Sel::Board][i];
     }
@@ -83,18 +66,220 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     }
 }
 
+/// Что известно о проекте и плате — для выбора следующего шага.
+#[derive(Clone, Copy, Default)]
+struct Facts {
+    firmware: bool,
+    /// У прошивки есть обмен nanopb-TCP (C-проект БУ/БЗ).
+    tcp: bool,
+    link: bool,
+    virt: bool,
+    waiting: bool,
+    /// Исходники новее работающей виртуальной платы.
+    stale: bool,
+    undefined: bool,
+    writes: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Folder,
+    Waiting,
+    Connect,
+    Flash,
+    Rebuild,
+    Jumper,
+    Virtual,
+    Locked,
+    Ready,
+}
+
+fn next_step(f: Facts) -> Step {
+    match f {
+        Facts { link: true, virt: true, stale: true, .. } => Step::Rebuild,
+        Facts { link: true, undefined: true, .. } => Step::Jumper,
+        Facts { link: true, virt: true, .. } => Step::Virtual,
+        Facts { link: true, writes: false, .. } => Step::Locked,
+        Facts { link: true, .. } => Step::Ready,
+        Facts { waiting: true, .. } => Step::Waiting,
+        Facts { firmware: false, .. } => Step::Folder,
+        Facts { tcp: false, .. } => Step::Flash,
+        _ => Step::Connect,
+    }
+}
+
+/// Одно главное действие сейчас — с кнопками.
+fn next_card(ui: &mut egui::Ui, sh: &Shared) {
+    let p = sh.pal;
+    let pr = sh.cfg.profile();
+    let fw = editor::resolve_fw_dir(&sh.cfg);
+    let step = next_step(Facts {
+        firmware: fw.is_some() || vboard::AVAILABLE && pr.project,
+        tcp: pr.project && sh.cfg.kind().has_exchange(),
+        link: sh.connected(),
+        virt: sh.st.link_virtual,
+        waiting: sh.st.reconnect.is_some(),
+        stale: fw
+            .as_deref()
+            .and_then(|d| editor::src_mtime(d, &sh.cfg))
+            .is_some_and(|m| sh.st.vboard_built_mtime > 0 && m > sh.st.vboard_built_mtime),
+        undefined: sh.st.board_role() == Some(Role::Undefined),
+        writes: sh.write_allowed(),
+    });
+    let (head, text, c) = match step {
+        Step::Folder => ("Укажите папку прошивки", format!("Студия не нашла исходники {}. Папка задаётся в «Настройках».", pr.board), p.accent),
+        Step::Waiting => ("Жду плату", "Связь оборвалась. Студия подключится сама, как только плата ответит.".into(), p.warn),
+        Step::Connect => ("Подключите плату", "Студия опросит адреса БУ, БЗ и UNDEFINED. Без железа подойдёт виртуальная плата: тот же код прошивки внутри студии.".into(), p.accent),
+        Step::Flash => ("Соберите и прошейте плату", format!("{} · {}: обмена по TCP у этой прошивки нет, работа идёт через SWD и лог USART3.", pr.board, sh.cfg.kind().label()), p.accent),
+        Step::Rebuild => ("Исходники новее виртуальной платы", "Пересоберите её, чтобы экраны показывали текущий код.".into(), p.warn),
+        Step::Jumper => ("Роль платы не определена", "Проверьте перемычку PG14 и перезапустите плату.".into(), p.err),
+        Step::Virtual => ("Работает виртуальная плата", "Все экраны показывают тот же код прошивки, но без железа.".into(), p.ok),
+        Step::Locked => ("Плата на связи, запись закрыта", "Чтение работает. Чтобы менять значения, откройте замок записи.".into(), p.ok),
+        Step::Ready => ("Плата на связи, запись открыта", "Изменения с «Регулировки» сразу уходят в железо.".into(), p.warn),
+    };
+    egui::Frame::new()
+        .fill(mix(c, 9.0, p.panel))
+        .stroke(Stroke::new(1.0_f32, mix(c, 45.0, p.panel)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(16, 13))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new(head).strong().size(17.0).color(p.fg));
+            para(ui, &p, &text);
+            if let Some(rc) = &sh.st.reconnect {
+                ui.label(RichText::new(format!("{} · попытка {}", rc.addr, rc.attempts + 1)).small().color(p.muted));
+            }
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let find = |ui: &mut egui::Ui, main: bool| {
+                    let r = if main {
+                        primary(ui, &p, "Найти плату")
+                    } else {
+                        ui.button("Найти плату")
+                    };
+                    if r.on_hover_text("Опросить адреса БУ, БЗ и UNDEFINED сразу и подключиться к ответившей").clicked()
+                    {
+                        sh.discover();
+                    }
+                };
+                let virt = |ui: &mut egui::Ui| {
+                    if pr.project
+                        && (vboard::AVAILABLE || fw.is_some())
+                        && !sh.st.link_virtual
+                        && ui
+                            .button("Виртуальная плата")
+                            .on_hover_text("Тот же код прошивки внутри студии — без железа")
+                            .clicked()
+                    {
+                        sh.connect_virtual();
+                    }
+                };
+                let go = |ui: &mut egui::Ui, text: &str, v: View, main: bool| {
+                    let r = if main { primary(ui, &p, text) } else { ui.button(text) };
+                    if r.clicked() {
+                        sh.act(Act::Go(v));
+                    }
+                };
+                match step {
+                    Step::Folder => go(ui, "Открыть настройки", View::Settings, true),
+                    Step::Waiting => {
+                        ui.spinner();
+                        find(ui, false);
+                        virt(ui);
+                    }
+                    Step::Connect => {
+                        find(ui, true);
+                        virt(ui);
+                    }
+                    Step::Flash => {
+                        go(ui, "Правка кода и прошивка", View::Code, true);
+                        go(ui, "SWD-отладка", View::Swd, false);
+                        virt(ui);
+                        if pr.project {
+                            find(ui, false);
+                        }
+                    }
+                    Step::Rebuild => {
+                        if let Some(root) = &fw {
+                            if ui
+                                .add_enabled_ui(sh.st.busy.is_none(), |ui| primary(ui, &p, "Пересобрать и проверить"))
+                                .inner
+                                .clicked()
+                            {
+                                sh.job(Job::VTest(root.clone()));
+                            }
+                        }
+                        go(ui, "Правка кода", View::Code, false);
+                    }
+                    Step::Jumper => {
+                        go(ui, "Роль и перемычка", View::Role, true);
+                        go(ui, "Лог платы", View::Log, false);
+                    }
+                    Step::Virtual => {
+                        go(ui, "Проверки", View::Checks, true);
+                        go(ui, "Регулировка", View::Tune, false);
+                        go(ui, "Правка кода", View::Code, false);
+                        find(ui, false);
+                    }
+                    Step::Locked | Step::Ready => {
+                        go(ui, "Состояние", View::State, true);
+                        go(ui, "Регулировка", View::Tune, false);
+                        go(ui, "Проверки", View::Checks, false);
+                        let (t, on) = if step == Step::Locked {
+                            ("Разрешить запись", true)
+                        } else {
+                            ("Закрыть запись", false)
+                        };
+                        if sh.cfg.write_guard && ui.button(t).clicked() {
+                            sh.act(Act::Arm(on));
+                        }
+                    }
+                }
+                if sh.connected() || sh.st.reconnect.is_some() {
+                    ui.separator();
+                    if sh.connected() && ui.button("Обновить статус").on_hover_text("GetBlockStatus").clicked()
+                    {
+                        sh.job(Job::Status);
+                    }
+                    if ui.button(if sh.connected() { "Отключиться" } else { "Не ждать" }).clicked() {
+                        sh.job(Job::Disconnect);
+                    }
+                }
+            });
+        });
+}
+
+#[cfg(test)]
+#[test]
+fn the_next_step_follows_the_link() {
+    let f = Facts { firmware: true, tcp: true, ..Facts::default() };
+    assert_eq!(next_step(Facts::default()), Step::Folder);
+    assert_eq!(next_step(f), Step::Connect);
+    assert_eq!(next_step(Facts { tcp: false, ..f }), Step::Flash);
+    assert_eq!(next_step(Facts { waiting: true, ..f }), Step::Waiting);
+    let v = Facts { link: true, virt: true, writes: true, ..f };
+    assert_eq!(next_step(v), Step::Virtual);
+    assert_eq!(next_step(Facts { stale: true, ..v }), Step::Rebuild);
+    let real = Facts { link: true, ..f };
+    assert_eq!(next_step(real), Step::Locked);
+    assert_eq!(next_step(Facts { stale: true, writes: true, ..real }), Step::Ready);
+    assert_eq!(next_step(Facts { undefined: true, ..real }), Step::Jumper);
+}
+
 /// Выбор проекта не подтверждает, что именно эта прошивка сейчас на плате.
 fn route(ui: &mut egui::Ui, sh: &Shared) {
     let kind = sh.cfg.kind();
     ui.horizontal_wrapped(|ui| {
         ui.strong(format!("Профиль: {}", kind.label()));
-        ui.label(if kind.is_rust() {
+        ui.label(if !sh.cfg.profile().project {
+            "Учебная прошивка без TCP: лог — USART3 / VCP, отладка — SWD."
+        } else if kind.is_rust() {
             "Прототип без TCP. Для лога используйте USART3 / VCP."
         } else {
             "К плате: nanopb-TCP по Ethernet. Плата не принимает gRPC."
         });
     });
-    if ui.link("Как работает Nano?").clicked() {
+    if sh.cfg.profile().project && ui.link("Как работает Nano?").clicked() {
         sh.act(Act::Go(View::Proto));
     }
 }
@@ -446,7 +631,7 @@ fn bridge_panel(ui: &mut egui::Ui, sh: &Shared) {
             match &sh.st.bridge {
                 Some(d) => {
                     badge(ui, &p, "работает", p.ok);
-                    ui.label(RichText::new(d).monospace().small().color(p.fg2));
+                    ui.label(RichText::new(d).monospace().size(11.5).color(p.fg2));
                 }
                 None if sh.st.bridge_err.is_some() => badge(ui, &p, "не запущен", p.err),
                 None => badge(ui, &p, "выключен", p.muted),
@@ -551,7 +736,7 @@ fn token_row(ui: &mut egui::Ui, sh: &Shared) {
         }
         let id = egui::Id::new("bridge_token_draft");
         let mut draft: String = ui.data(|d| d.get_temp(id)).unwrap_or_else(|| sh.cfg.bridge_token.clone());
-        let r = ui.add(egui::TextEdit::singleline(&mut draft).desired_width(260.0).font(egui::TextStyle::Monospace));
+        let r = ui.add(line_edit(&mut draft).desired_width(260.0).font(egui::TextStyle::Monospace));
         if r.lost_focus() {
             let t = draft.trim().to_string();
             if t != sh.cfg.bridge_token && !t.is_empty() {
@@ -639,9 +824,16 @@ fn studio_panel(ui: &mut egui::Ui, sh: &Shared) {
                 badge(ui, &p, msg, p.ok);
             }
         });
-        card(&mut c[1], &p, "Студия", |ui| {
-            if vboard::AVAILABLE {
-                ui.horizontal(|ui| {
+        ports_card(&mut c[1], sh);
+    });
+}
+
+/// Лог, SWD и сверка с виртуальной платой.
+fn ports_card(ui: &mut egui::Ui, sh: &Shared) {
+    let p = sh.pal;
+    card(ui, &p, if sh.cfg.profile().project { "Студия" } else { "Лог и SWD" }, |ui| {
+        if vboard::AVAILABLE && sh.has_tcp() {
+            ui.horizontal(|ui| {
                     let mut cmp = sh.cfg.compare_virtual;
                     if ui.checkbox(&mut cmp, "сверять ответы с виртуальной платой").changed() {
                         save(sh, |c| c.compare_virtual = cmp);
@@ -651,39 +843,39 @@ fn studio_panel(ui: &mut egui::Ui, sh: &Shared) {
                         badge(ui, &p, "пауза: запущена виртуальная", p.warn);
                     }
                 });
-            }
-            ui.horizontal(|ui| {
-                ui.label("USART3");
-                if let Some(lp) = &sh.st.log_port {
-                    badge(ui, &p, lp, p.ok);
-                    if ui.small_button("✕").clicked() {
-                        sh.job(Job::LogClose);
-                    }
-                } else {
-                    egui::ComboBox::from_id_salt("logport").selected_text("выбрать порт").show_ui(ui, |ui| {
-                        for port in &sh.ports {
-                            if ui.selectable_label(false, format!("{}  {}", port.name, port.desc)).clicked() {
-                                let name = port.name.clone();
-                                save(sh, |c| c.log_port = name.clone());
-                                sh.job(Job::LogOpen(name));
-                            }
+        }
+        ui.horizontal(|ui| {
+            ui.label("USART3");
+            if let Some(lp) = &sh.st.log_port {
+                badge(ui, &p, lp, p.ok);
+                if ui.small_button("✕").clicked() {
+                    sh.job(Job::LogClose);
+                }
+            } else {
+                egui::ComboBox::from_id_salt("logport").selected_text("выбрать порт").show_ui(ui, |ui| {
+                    for port in &sh.ports {
+                        if ui.selectable_label(false, format!("{}  {}", port.name, port.desc)).clicked() {
+                            let name = port.name.clone();
+                            save(sh, |c| c.log_port = name.clone());
+                            sh.job(Job::LogOpen(name));
                         }
-                    });
-                    if ui.small_button("⟳").on_hover_text("обновить список портов").clicked() {
-                        sh.act(Act::RefreshPorts);
                     }
+                });
+                if ui.small_button("⟳").on_hover_text("обновить список портов").clicked() {
+                    sh.act(Act::RefreshPorts);
                 }
-            });
-            ui.horizontal(|ui| {
-                ui.label("SWD");
-                if sh.st.swd.is_some() {
-                    if ui.button("открыть").clicked() {
-                        sh.act(Act::Go(View::Swd));
-                    }
-                } else if ui.button("Подключить").on_hover_text("OpenOCD, stm32h7x").clicked() {
-                    sh.job(Job::SwdStart(sh.cfg.ocd.clone()));
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("SWD");
+            if sh.st.swd.is_some() {
+                if ui.button("открыть").clicked() {
+                    sh.act(Act::Go(View::Swd));
                 }
-            });
+            } else if ui.button("Подключить").on_hover_text(format!("OpenOCD {}", sh.cfg.ocd.args.join(" "))).clicked()
+            {
+                sh.job(Job::SwdStart(sh.cfg.ocd.clone()));
+            }
         });
     });
 }
@@ -694,7 +886,7 @@ fn first_steps(ui: &mut egui::Ui, sh: &Shared) {
     ui.label(RichText::new("С чего начать").strong().color(p.fg2));
     ui.horizontal_wrapped(|ui| {
         for (n, t, tip) in [
-            ("1", "Без железа", "«Виртуальная плата», затем «Инженерам → Проверки»."),
+            ("1", "Без железа", "«Виртуальная плата», затем «Проверки»."),
             ("2", "Голая NUCLEO", "Прошить, выбрать порт USART3 (Студия), проверить роль по PG14."),
             ("3", "Ethernet", "«Найти плату». Перемычка → БЗ, RESET, снова «Найти плату»."),
             ("4", "Плата в блоке", "«Регулировка»: READ датчиков, затем запись по одной подсистеме с прибором."),

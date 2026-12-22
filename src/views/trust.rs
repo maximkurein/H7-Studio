@@ -82,7 +82,12 @@ impl St {
         if self.package.trim().is_empty() || self.key.trim().is_empty() {
             return None;
         }
-        Some(fwtrust::verify_package(Path::new(self.package.trim()), Path::new(self.key.trim()), spec(self.board), self.wanted()))
+        Some(fwtrust::verify_package(
+            Path::new(self.package.trim()),
+            Path::new(self.key.trim()),
+            spec(self.board),
+            self.wanted(),
+        ))
     }
 
     fn verify(&mut self) {
@@ -138,11 +143,16 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
         .filter(|(ev, _)| st.verified().is_some_and(|v| v.evidence() == *ev))
         .map(|(_, b)| b);
 
-    crate::widgets::h1(
+    crate::kit::title(
         ui,
         &p,
         "Подлинность ПО",
-        &format!("{} ({}) · вариант прошивки из настроек: {}", sh.cfg.profile().board, sh.cfg.profile().chip, kind.label()),
+        &format!(
+            "{} ({}) · вариант прошивки из настроек: {}",
+            sh.cfg.profile().board,
+            sh.cfg.profile().chip,
+            kind.label()
+        ),
     );
     trust_view::help_button(ui, &p);
     ui.add_space(6.0);
@@ -169,22 +179,36 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
     crate::widgets::card(ui, &p, "Пакет и ключ", |ui| {
         ui.label("Каталог пакета (manifest.json, manifest.sig, firmware.bin)");
         let a = ui
-            .add(egui::TextEdit::singleline(&mut st.package).desired_width(f32::INFINITY).hint_text("Полный путь к каталогу"))
+            .add(
+                crate::widgets::line_edit(&mut st.package)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Полный путь к каталогу"),
+            )
             .changed();
         ui.label("Доверенный открытый ключ издателя (.sec1, 65 байт) — из отдельного источника");
         let b = ui
-            .add(egui::TextEdit::singleline(&mut st.key).desired_width(f32::INFINITY).hint_text("Ключ, полученный не вместе с пакетом"))
+            .add(
+                crate::widgets::line_edit(&mut st.key)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Ключ, полученный не вместе с пакетом"),
+            )
             .changed();
         let c = ui
             .checkbox(&mut st.any_variant, "Принять любой вариант (C, Rust · суперцикл, Rust · Embassy)")
-            .on_hover_text("Иначе пакет обязан быть того варианта, что выбран в «Настройках»: другой вариант — «ошибочное ПО».")
+            .on_hover_text(
+                "Иначе пакет обязан быть того варианта, что выбран в «Настройках»: другой вариант — «ошибочное ПО».",
+            )
             .changed();
         if a || b || c {
             st.result = None;
             st.note = None;
             st.watch = None;
         }
-        crate::widgets::hint(ui, &p, "Ключ из самого пакета ничего не доказывает: подделку можно подписать её собственным ключом.");
+        crate::widgets::hint(
+            ui,
+            &p,
+            "Ключ из самого пакета ничего не доказывает: подделку можно подписать её собственным ключом.",
+        );
         if crate::widgets::primary(ui, &p, "Проверить пакет").clicked() {
             st.verify();
         }
@@ -192,7 +216,10 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared, st: &mut St) {
 
     crate::widgets::card(ui, &p, "Плата: сверка Flash по SWD", |ui| {
         if !real {
-            ui.label(RichText::new("Подключите ST-Link на экране «SWD-отладка», чтобы сверить плату с пакетом.").color(p.muted));
+            ui.label(
+                RichText::new("Подключите ST-Link на экране «SWD-отладка», чтобы сверить плату с пакетом.")
+                    .color(p.muted),
+            );
         }
         let ready = real && sh.st.busy.is_none() && st.verified().is_some();
         if ui
@@ -232,7 +259,10 @@ mod tests {
             let flash = pr.mem.iter().find(|r| r.start == 0x0800_0000).unwrap();
             assert_eq!(spec(b).flash_size, flash.size_kb * 1024);
             assert_eq!(spec(b).board, pr.board);
-            for (lo, hi) in match spec(b).payload { Payload::Version { ram } => ram, _ => unreachable!() } {
+            for (lo, hi) in match spec(b).payload {
+                Payload::Version { ram } => ram,
+                _ => unreachable!(),
+            } {
                 assert!(pr.in_memory(*lo, 4) && pr.in_memory(hi - 4, 4), "{}: RAM 0x{lo:08X}", pr.short);
             }
         }

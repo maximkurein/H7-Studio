@@ -8,7 +8,7 @@ use eframe::egui::{self, RichText};
 pub fn show(ui: &mut egui::Ui, sh: &Shared) {
     super::no_exchange(ui, &sh.pal, sh.cfg.kind());
     let p = sh.pal;
-    h1(ui, &p, "Проверки", "Только чтение, кроме одной попытки WRITE в UNDEFINED (она обязана быть отклонена). Номер слева — шаг START.md.");
+    crate::kit::title(ui, &p, "Проверки", "Только чтение, кроме одной попытки WRITE в UNDEFINED (она обязана быть отклонена). Номер слева — шаг START.md.");
     ui.horizontal(|ui| {
         if ui
             .add_enabled(
@@ -51,7 +51,7 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared) {
             for c in &sh.st.checks {
                 ui.label(RichText::new(&c.step).monospace().color(p.muted));
                 ui.label(&c.what);
-                ui.label(RichText::new(&c.got).monospace().small());
+                ui.label(RichText::new(&c.got).monospace().size(11.5));
                 match c.ok {
                     Some(true) => badge(ui, &p, "OK", p.ok),
                     Some(false) => badge(ui, &p, "НЕТ", p.err),
@@ -62,5 +62,5 @@ pub fn show(ui: &mut egui::Ui, sh: &Shared) {
         });
     });
     ui.add_space(6.0);
-    hint(ui, &p, "Тракт (шаг 9.4–9.8) автоматически не пишется: WRITE подавайте на экране «Устройства» и подтверждайте прибором.");
+    hint(ui, &p, "Тракт (шаг 9.4–9.8) автоматически не пишется: WRITE подавайте на экране «Состояние» → «Все устройства» и подтверждайте прибором.");
 }
